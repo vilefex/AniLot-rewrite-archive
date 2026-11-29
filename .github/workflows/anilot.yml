@@ -190,14 +190,35 @@ jobs:
         with:
           gradle-version: "8.10.2"
       - name: Install Android SDK platform
+        shell: bash
         run: |
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager was not found under ANDROID_HOME=$ANDROID_HOME"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_HOME/ANDROID_SDK_ROOT is not set on this runner"
             exit 1
           fi
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager was not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          echo "Android SDK root: $SDK_ROOT"
           yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "build-tools;34.0.0"
+          ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
+          if [ ! -s "$ANDROID_JAR" ]; then
+            echo "::error::Android platform android-34 was not installed: $ANDROID_JAR is missing"
+            find "$SDK_ROOT/platforms" -maxdepth 3 -type f -name android.jar -print 2>/dev/null || true
+            exit 1
+          fi
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_PLATFORM=android-34"
+            echo "ANDROID_JAR=$ANDROID_JAR"
+          } >> "$GITHUB_ENV"
+          echo "Using Android platform: $ANDROID_JAR"
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build native library (Slint + Rust)
@@ -247,6 +268,8 @@ jobs:
     name: iOS (.ipa, unsigned)
     needs: test
     runs-on: macos-26
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
