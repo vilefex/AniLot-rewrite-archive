@@ -1,0 +1,63 @@
+[package]
+name = "anilot"
+version = "11.0.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "AniLot — неофициальный клиент Anixart (Rust + Slint), Windows / Linux / macOS / Android / iOS"
+build = "build.rs"
+
+[lib]
+name = "anilot"
+crate-type = ["lib", "cdylib"]
+
+[[bin]]
+name = "anilot"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+# Windows / Linux / macOS / iOS (winit)
+desktop = ["slint/backend-winit", "slint/renderer-femtovg", "slint/renderer-software"]
+# Android (android-activity + NativeActivity)
+android = ["slint/backend-android-activity-06", "slint/renderer-femtovg"]
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "brotli", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+url = "2"
+thiserror = "1"
+async-trait = "0.1"
+futures = "0.3"
+parking_lot = "0.12"
+log = "0.4"
+env_logger = "0.11"
+base64 = "0.22"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+encoding_rs = "0.8"
+dirs = "5"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+libloading = "0.8"
+arboard = "3"
+open = "5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+android-activity = { version = "0.6", features = ["native-activity"] }
+
+[build-dependencies]
+slint-build = "1.19"
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
