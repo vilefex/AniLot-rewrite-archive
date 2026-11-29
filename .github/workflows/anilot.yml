@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: anilot-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -192,8 +192,6 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build native library (Slint + Rust)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o android/app/src/main/jniLibs \
