@@ -204,7 +204,11 @@ jobs:
             exit 1
           fi
           echo "Android SDK root: $SDK_ROOT"
-          yes | "$SDKMANAGER" --licenses
+          # sdkmanager exits after accepting the licenses; yes then receives SIGPIPE.
+          # Disable pipefail only for this expected pipeline, not for the installation step.
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
+          set -o pipefail
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "build-tools;34.0.0"
           ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
           if [ ! -s "$ANDROID_JAR" ]; then
