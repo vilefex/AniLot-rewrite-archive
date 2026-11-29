@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: anilot-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
