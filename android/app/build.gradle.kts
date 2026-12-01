@@ -7,7 +7,7 @@ android {
     namespace = "org.aateam.anilot"
     compileSdk = 34
     // Keep Gradle and cargo-ndk on the same NDK that Slint's Android renderer expects.
-    ndkVersion = "30.0.16248370"
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         applicationId = "org.aateam.AniLot"
