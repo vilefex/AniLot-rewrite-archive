@@ -264,8 +264,9 @@ jobs:
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
           set -o pipefail
-          # rust-skia documents NDK r27d+ and Android API 26 for its Android targets.
-          NDK_VERSION="27.3.13750724"
+          # skia-bindings 0.157.0 Android prebuilts require libc++ from NDK r30.
+          # NDK <= r29 does not export __hash_memory, causing dlopen to fail at app startup.
+          NDK_VERSION="30.0.16248370"
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION"
           ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
           ANDROID_NDK_ROOT="$SDK_ROOT/ndk/$NDK_VERSION"
@@ -321,13 +322,20 @@ jobs:
           install -D "$NDK_SYSROOT_LIB/x86_64-linux-android/libc++_shared.so" \
             android/app/src/main/jniLibs/x86_64/libc++_shared.so
           LLVM_READ_ELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          HASH_SYMBOL="_ZNSt6__ndk113__hash_memoryEPKvm"
           for ABI in arm64-v8a x86_64; do
             NATIVE="android/app/src/main/jniLibs/$ABI/libanilot.so"
+            RUNTIME="android/app/src/main/jniLibs/$ABI/libc++_shared.so"
             if ! "$LLVM_READ_ELF" -d "$NATIVE" | grep -Fq "libc++_shared.so"; then
               echo "::error::libanilot.so for $ABI is not linked against libc++_shared.so"
               exit 1
             fi
-            test -s "android/app/src/main/jniLibs/$ABI/libc++_shared.so"
+            test -s "$RUNTIME"
+            if ! "$LLVM_READ_ELF" --dyn-syms --wide "$RUNTIME" | grep -Fq "$HASH_SYMBOL"; then
+              echo "::error::NDK $NDK_VERSION libc++_shared.so for $ABI does not export __hash_memory"
+              exit 1
+            fi
+            echo "Verified $ABI libc++_shared.so exports __hash_memory"
           done
       - name: Launcher icons
         run: |
@@ -350,10 +358,18 @@ jobs:
           APK_DIR="$(mktemp -d)"
           unzip -q android/app/build/outputs/apk/release/app-release-unsigned.apk -d "$APK_DIR"
           LLVM_READ_ELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          HASH_SYMBOL="_ZNSt6__ndk113__hash_memoryEPKvm"
           for ABI in arm64-v8a x86_64; do
-            test -s "$APK_DIR/lib/$ABI/libanilot.so"
-            test -s "$APK_DIR/lib/$ABI/libc++_shared.so"
-            "$LLVM_READ_ELF" -d "$APK_DIR/lib/$ABI/libanilot.so" | grep -F "libc++_shared.so"
+            NATIVE="$APK_DIR/lib/$ABI/libanilot.so"
+            RUNTIME="$APK_DIR/lib/$ABI/libc++_shared.so"
+            test -s "$NATIVE"
+            test -s "$RUNTIME"
+            "$LLVM_READ_ELF" -d "$NATIVE" | grep -F "libc++_shared.so"
+            if ! "$LLVM_READ_ELF" --dyn-syms --wide "$RUNTIME" | grep -Fq "$HASH_SYMBOL"; then
+              echo "::error::Packaged libc++_shared.so for $ABI does not export __hash_memory"
+              exit 1
+            fi
+            echo "Verified APK $ABI runtime exports __hash_memory"
           done
       - name: Sign APK (CI keystore)
         env:

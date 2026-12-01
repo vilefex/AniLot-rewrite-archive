@@ -76,7 +76,10 @@ cargo test --lib
 * **Linux**: `libfontconfig1-dev libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev`; для плеера — `libmpv2`.
 * **Windows**: положите `libmpv-2.dll` рядом с `AniLot.exe` (CI кладёт его в `.zip`).
 * **macOS/iOS**: Xcode Command Line Tools (компилируется `platform/apple/anilot_av.m`).
-* **Android**: требуется Android NDK r27d или новее и API 26+. Сборка включает ARM64 и x86_64
+* **Android**: для текущего `skia-bindings 0.157.0` требуется Android NDK r30
+  (`30.0.16248370`) и API 26+. NDK r27/r29 не экспортируют `__hash_memory`, поэтому
+  собранное приложение завершается с `UnsatisfiedLinkError` при запуске. CI проверяет наличие
+  этого символа в `libc++_shared.so` для ARM64 и x86_64.
   (32-bit ARM исключён: текущий rust-skia не поддерживает этот Android target).
   Задайте `ANDROID_NDK` и target-specific `CC_*/CXX_*` на NDK Clang wrappers, затем выполните
   `cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --lib --no-default-features --features android`

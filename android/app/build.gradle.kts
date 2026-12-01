@@ -6,8 +6,8 @@ plugins {
 android {
     namespace = "org.aateam.anilot"
     compileSdk = 34
-    // Keep Gradle and cargo-ndk on the same NDK that Slint's Android renderer expects.
-    ndkVersion = "27.3.13750724"
+    // Match rust-skia 0.157.0 Android prebuilts; older libc++ misses __hash_memory.
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "org.aateam.AniLot"
