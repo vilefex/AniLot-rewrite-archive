@@ -798,7 +798,7 @@ fn refresh_downloads(weak: &Weak<MainWindow>) {
                     downloads::DlStatus::Queued => "в очереди".to_string(),
                     downloads::DlStatus::Running => format!("загрузка {}%", (e.progress * 100.0) as i32),
                     downloads::DlStatus::Done => format!("готово · {:.1} МБ", e.bytes as f64 / 1_048_576.0),
-                    downloads::DlStatus::Failed => format!("ошибка: {}", e.error),
+                    downloads::DlStatus::Failed => format!("ошибка: {} · нажмите, чтобы повторить", e.error),
                     downloads::DlStatus::Cancelled => "отменено".to_string(),
                 };
                 let name = if e.episode_title.is_empty() { format!("Серия {}", e.position) } else { e.episode_title.clone() };
@@ -1297,10 +1297,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let w = w.clone();
         move |id| {
             let Some(entry) = downloads::get(id.as_str()) else { return };
-            if entry.status != downloads::DlStatus::Done {
-                toast(&w, "Серия ещё не загружена");
-                return;
-            }
             let ctx = EpisodeCtx {
                 release: Release { id: entry.release_id, title_ru: entry.release_title.clone(), ..Default::default() },
                 type_id: 0,
@@ -1309,7 +1305,12 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 episode_name: entry.episode_title.clone(),
                 episodes: vec![],
             };
-            play_episode(&w, ctx);
+            match entry.status {
+                downloads::DlStatus::Done => play_episode(&w, ctx),
+                // Сбойную или отменённую загрузку можно перезапустить касанием: частично скачанное докачается.
+                downloads::DlStatus::Failed | downloads::DlStatus::Cancelled => download_episode(&w, ctx),
+                downloads::DlStatus::Queued | downloads::DlStatus::Running => toast(&w, "Серия ещё загружается"),
+            }
         }
     });
     ui.on_download_remove({
@@ -1435,6 +1436,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
             })
         });
     }
+
+    // загрузки, прерванные закрытием приложения, помечаются ошибкой и могут быть докачаны
+    downloads::recover_interrupted();
+    refresh_downloads(&w);
 
     // старт
     if api().is_authorized() {
