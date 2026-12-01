@@ -249,6 +249,16 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
             return id;
         }
     }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = cancel_flags().lock();
+        if active.contains_key(&id) {
+            return id;
+        }
+        active.insert(id.clone(), flag.clone());
+    }
+
     let dir = data_dir().join("downloads").join(&id);
     let _ = std::fs::create_dir_all(&dir);
     let is_hls = req.stream.kind == StreamKind::Hls;
@@ -269,15 +279,6 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
     };
     put(&entry);
     on_update(entry.clone());
-    let flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut active = cancel_flags().lock();
-        if active.contains_key(&id) {
-            return id;
-        }
-        active.insert(id.clone(), flag.clone());
-    }
-
     let id2 = id.clone();
     crate::util::runtime().spawn(async move {
         let _permit = slot().acquire().await.ok();
