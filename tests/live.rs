@@ -100,3 +100,38 @@ async fn anixart_release_episodes_and_kodik_stream() {
     assert!(status.is_success());
     assert!(body.starts_with("#EXTM3U") || status.as_u16() == 206);
 }
+
+/// Реальная загрузка серии (HLS Kodik): проверяет, что сегменты скачиваются, плейлист переписывается,
+/// а запись переходит в статус «готово». Самое лёгкое качество — чтобы тест шёл быстрее.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "сеть"]
+async fn kodik_episode_download_finishes() {
+    use anilot::downloads::{self, DlStatus};
+    tmp_data();
+    let api = anilot::anixart::api::api();
+    let (_ty, src) = api.primary_source(1).await.expect("type+source");
+    let target = api.episode_target(1, src.id, 1).await.expect("target");
+    let resolved = anilot::streams::Registry::standard().resolve(&target).await.expect("resolve stream");
+    let stream = resolved.streams.last().cloned().expect("поток");
+    println!("качаем {} {:?} {}", stream.quality, stream.kind, stream.url);
+    let id = downloads::start(
+        downloads::Request { release_id: 1, release_title: "test".into(), episode_title: "1".into(), position: 1, source_id: src.id, stream },
+        std::sync::Arc::new(|e: downloads::DownloadEntry| println!("  {:?} {:.0}% {} байт {}", e.status, e.progress * 100.0, e.bytes, e.error)),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(480);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let e = downloads::get(&id).expect("запись");
+        match e.status {
+            DlStatus::Done => {
+                println!("готово: {} ({} байт)", e.path, e.bytes);
+                assert!(std::path::Path::new(&e.path).exists());
+                assert!(e.bytes > 100_000);
+                break;
+            }
+            DlStatus::Failed | DlStatus::Cancelled => panic!("загрузка не удалась: {}", e.error),
+            _ => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "таймаут теста");
+    }
+}
