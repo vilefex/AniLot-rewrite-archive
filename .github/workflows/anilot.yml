@@ -307,35 +307,29 @@ jobs:
         run: cargo install cargo-ndk --locked
       - name: Build native library (Slint + Rust)
         run: |
-          # rust-skia's Android build supports 64-bit ARM and x86_64 at API 26+.
-          # Use the same NDK and per-target Clang wrappers for Cargo, bindgen and Skia GN.
+          # Skia 0.157.0 Android prebuilts require NDK r30 libc++_static.a.
+          # rust-skia links c++_static + c++abi; use the same r30 Clang for Cargo, bindgen and Skia GN.
           cargo ndk --platform 26 -t arm64-v8a -t x86_64 \
             -o android/app/src/main/jniLibs \
             build --release --lib --no-default-features --features android
-      - name: Bundle NDK libc++ runtime
+      - name: Verify native libc++ symbol resolution
         shell: bash
         run: |
           set -euo pipefail
-          NDK_SYSROOT_LIB="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
-          install -D "$NDK_SYSROOT_LIB/aarch64-linux-android/libc++_shared.so" \
-            android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
-          install -D "$NDK_SYSROOT_LIB/x86_64-linux-android/libc++_shared.so" \
-            android/app/src/main/jniLibs/x86_64/libc++_shared.so
-          LLVM_READ_ELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          LLVM_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LLVM_NM="$LLVM_BIN/llvm-nm"
           HASH_SYMBOL="_ZNSt6__ndk113__hash_memoryEPKvm"
+          # rust-skia 0.157.0 already links Android's libc++_static.a and libc++abi.a.
+          # With NDK r30, the prebuilt Skia reference must be resolved inside libanilot.so.
           for ABI in arm64-v8a x86_64; do
             NATIVE="android/app/src/main/jniLibs/$ABI/libanilot.so"
-            RUNTIME="android/app/src/main/jniLibs/$ABI/libc++_shared.so"
-            if ! "$LLVM_READ_ELF" -d "$NATIVE" | grep -Fq "libc++_shared.so"; then
-              echo "::error::libanilot.so for $ABI is not linked against libc++_shared.so"
+            test -s "$NATIVE"
+            if "$LLVM_NM" --dynamic --undefined-only "$NATIVE" | grep -Fq "$HASH_SYMBOL"; then
+              echo "::error::Unresolved __hash_memory remains in libanilot.so for $ABI"
+              "$LLVM_NM" --dynamic --undefined-only "$NATIVE" | grep -F "$HASH_SYMBOL" || true
               exit 1
             fi
-            test -s "$RUNTIME"
-            if ! "$LLVM_READ_ELF" --dyn-syms --wide "$RUNTIME" | grep -Fq "$HASH_SYMBOL"; then
-              echo "::error::NDK $NDK_VERSION libc++_shared.so for $ABI does not export __hash_memory"
-              exit 1
-            fi
-            echo "Verified $ABI libc++_shared.so exports __hash_memory"
+            echo "Verified $ABI libanilot.so has no unresolved __hash_memory"
           done
       - name: Launcher icons
         run: |
@@ -351,25 +345,22 @@ jobs:
           done
       - name: Build APK
         run: gradle -p android assembleRelease --no-daemon
-      - name: Verify APK native runtime
+      - name: Verify APK native symbol resolution
         shell: bash
         run: |
           set -euo pipefail
           APK_DIR="$(mktemp -d)"
           unzip -q android/app/build/outputs/apk/release/app-release-unsigned.apk -d "$APK_DIR"
-          LLVM_READ_ELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          LLVM_NM="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           HASH_SYMBOL="_ZNSt6__ndk113__hash_memoryEPKvm"
           for ABI in arm64-v8a x86_64; do
             NATIVE="$APK_DIR/lib/$ABI/libanilot.so"
-            RUNTIME="$APK_DIR/lib/$ABI/libc++_shared.so"
             test -s "$NATIVE"
-            test -s "$RUNTIME"
-            "$LLVM_READ_ELF" -d "$NATIVE" | grep -F "libc++_shared.so"
-            if ! "$LLVM_READ_ELF" --dyn-syms --wide "$RUNTIME" | grep -Fq "$HASH_SYMBOL"; then
-              echo "::error::Packaged libc++_shared.so for $ABI does not export __hash_memory"
+            if "$LLVM_NM" --dynamic --undefined-only "$NATIVE" | grep -Fq "$HASH_SYMBOL"; then
+              echo "::error::APK contains unresolved __hash_memory for $ABI"
               exit 1
             fi
-            echo "Verified APK $ABI runtime exports __hash_memory"
+            echo "Verified APK $ABI native library has no unresolved __hash_memory"
           done
       - name: Sign APK (CI keystore)
         env:

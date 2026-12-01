@@ -77,9 +77,11 @@ cargo test --lib
 * **Windows**: положите `libmpv-2.dll` рядом с `AniLot.exe` (CI кладёт его в `.zip`).
 * **macOS/iOS**: Xcode Command Line Tools (компилируется `platform/apple/anilot_av.m`).
 * **Android**: для текущего `skia-bindings 0.157.0` требуется Android NDK r30
-  (`30.0.16248370`) и API 26+. NDK r27/r29 не экспортируют `__hash_memory`, поэтому
-  собранное приложение завершается с `UnsatisfiedLinkError` при запуске. CI проверяет наличие
-  этого символа в `libc++_shared.so` для ARM64 и x86_64.
+  (`30.0.16248370`) и API 26+. NDK r27/r29 не содержат нужную реализацию `__hash_memory`
+  в `libc++_static.a`, из-за чего Skia prebuilt оставляет неразрешённый символ.
+  rust-skia для Android линкует `c++_static` и `c++abi` из NDK; отдельный
+  `libc++_shared.so` добавлять не нужно. CI проверяет отсутствие неразрешённого символа
+  в `libanilot.so` и уже собранном APK для ARM64 и x86_64.
   (32-bit ARM исключён: текущий rust-skia не поддерживает этот Android target).
   Задайте `ANDROID_NDK` и target-specific `CC_*/CXX_*` на NDK Clang wrappers, затем выполните
   `cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --lib --no-default-features --features android`
