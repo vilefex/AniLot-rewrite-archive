@@ -626,6 +626,10 @@ export component MainWindow inherits Window {
     property <string> player-menu: "";
     property <bool> controls-visible: true;
     property <int> idle-ticks: 0;
+    // двойное касание: слева/справа — перемотка ±10 с, в центре — полный экран
+    property <bool> tap-pending: false;
+    property <string> flash;
+    property <bool> flash-right: false;
     // боковые поля, чтобы на широком окне контент не растягивался
     // Адаптивность: от 800px ширины вместо нижних вкладок появляется боковая панель.
     property <bool> wide: root.width >= 800px;
@@ -783,6 +787,12 @@ export component MainWindow inherits Window {
                                     alignment: center;
                                     Text { text: d.title; color: Theme.text; font-weight: 600; overflow: elide; }
                                     Text { text: d.subtitle; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                    if d.progress > 0 && d.progress < 1 : Rectangle {
+                                        height: 3px;
+                                        border-radius: 2px;
+                                        background: Theme.border;
+                                        Rectangle { x: 0px; width: parent.width * d.progress; height: parent.height; border-radius: 2px; background: Theme.accent; }
+                                    }
                                 }
                                 Rectangle {
                                     width: 44px;
@@ -1329,7 +1339,7 @@ export component MainWindow inherits Window {
         // субтитры плавно опускаются, когда панель скрыта
         if root.subtitle-text != "" : Text {
             x: 20px;
-            y: parent.height - self.height - (root.controls-visible ? 124px : 40px);
+            y: parent.height - self.height - (root.controls-visible ? 124px : 40px) - root.safe-bottom;
             width: parent.width - 40px;
             text: root.subtitle-text;
             color: #ffffff;
@@ -1350,16 +1360,59 @@ export component MainWindow inherits Window {
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.move) { root.poke(); }
             }
+            // Одиночное касание ждёт ~0.23 с: если пришло второе — это двойное касание (перемотка),
+            // и пауза не должна мигать.
             clicked => {
                 if (root.player-menu != "") {
                     root.player-menu = "";
-                } else if (root.controls-visible) {
-                    root.player-toggle();
-                    root.poke();
                 } else {
-                    root.poke();
+                    root.tap-pending = true;
                 }
             }
+            double-clicked => {
+                root.tap-pending = false;
+                if (self.mouse-x < self.width / 3) {
+                    root.player-seek-rel(-10);
+                    root.flash-right = false;
+                    root.flash = "−10 с";
+                    root.poke();
+                } else if (self.mouse-x > self.width * 2 / 3) {
+                    root.player-seek-rel(10);
+                    root.flash-right = true;
+                    root.flash = "+10 с";
+                    root.poke();
+                } else {
+                    root.full-screen = !root.full-screen;
+                }
+            }
+        }
+
+        Timer {
+            interval: 230ms;
+            running: root.tap-pending;
+            triggered => {
+                root.tap-pending = false;
+                if (root.controls-visible) {
+                    root.player-toggle();
+                }
+                root.poke();
+            }
+        }
+
+        // подсказка о перемотке двойным касанием
+        if root.flash != "" : Rectangle {
+            x: (root.flash-right ? parent.width * 0.75 : parent.width * 0.25) - self.width / 2;
+            y: (parent.height - self.height) / 2;
+            width: 96px;
+            height: 44px;
+            border-radius: 22px;
+            background: #000000b0;
+            Text { width: parent.width; height: parent.height; text: root.flash; color: #ffffff; font-size: 16px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Timer {
+            interval: 700ms;
+            running: root.flash != "";
+            triggered => { root.flash = ""; }
         }
 
         // ── верхняя панель (выезжает сверху) ──
@@ -1367,7 +1420,7 @@ export component MainWindow inherits Window {
             x: 0px;
             y: root.controls-visible ? 0px : -self.height;
             width: parent.width;
-            height: 84px;
+            height: 84px + root.safe-top;
             background: @linear-gradient(180deg, #000000c0 0%, #00000000 100%);
             animate y { duration: 200ms; easing: ease-out; }
             TouchArea {
@@ -1378,7 +1431,7 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 14px;
-                padding-top: 8px;
+                padding-top: 8px + root.safe-top;
                 spacing: 6px;
                 alignment: start;
                 Rectangle {
@@ -1407,7 +1460,7 @@ export component MainWindow inherits Window {
             primary: true;
             text: root.skip-label;
             x: parent.width - self.width - 16px;
-            y: parent.height - self.height - (root.controls-visible ? 124px : 28px);
+            y: parent.height - self.height - (root.controls-visible ? 124px : 28px) - root.safe-bottom;
             animate y { duration: 200ms; easing: ease-out; }
             clicked => { root.player-skip(); }
         }
@@ -1417,7 +1470,7 @@ export component MainWindow inherits Window {
             x: 0px;
             y: root.controls-visible ? parent.height - self.height : parent.height;
             width: parent.width;
-            height: 118px;
+            height: 118px + root.safe-bottom;
             background: @linear-gradient(180deg, #00000000 0%, #000000d0 100%);
             animate y { duration: 200ms; easing: ease-out; }
             TouchArea {
@@ -1428,7 +1481,7 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding-left: 14px;
                 padding-right: 14px;
-                padding-bottom: 8px;
+                padding-bottom: 8px + root.safe-bottom;
                 alignment: end;
                 spacing: 2px;
                 HorizontalLayout {
@@ -1473,9 +1526,9 @@ export component MainWindow inherits Window {
         // ── панель настроек плеера: скорость, качество, субтитры, внешний плеер ──
         if root.player-menu != "" : Rectangle {
             width: min(parent.width - 24px, 290px);
-            height: min(parent.height - 200px, root.menu-rows * 46px + 16px);
+            height: min(parent.height - 150px - root.safe-top - root.safe-bottom, root.menu-rows * 46px + 16px);
             x: parent.width - self.width - 12px;
-            y: parent.height - 126px - self.height;
+            y: parent.height - 126px - root.safe-bottom - self.height;
             background: #1b1b20f2;
             border-radius: 14px;
             border-width: 1px;
