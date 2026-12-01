@@ -4,12 +4,13 @@
 
 use crate::storage::store;
 use crate::streams::{Headers, Stream, StreamKind};
-use crate::util::{absolutize, data_dir, http, now_secs, AniError, Result};
+use crate::util::{absolutize, data_dir, now_secs, AniError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 const NS: &str = "downloads_v1";
@@ -101,8 +102,30 @@ pub fn remove(id: &str) {
     store().remove(NS, id);
 }
 
+/// Отдельный клиент для загрузок. У общего клиента `http()` стоит общий таймаут запроса 20 с,
+/// из-за чего любая большая серия обрывалась на середине. Здесь ограничены только установка
+/// соединения и пауза между порциями данных (см. `STALL_TIMEOUT`), а сжатие отключено, чтобы
+/// `Range`/`Content-Length` соответствовали реальным байтам файла.
+fn dl_http() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(crate::util::BROWSER_UA)
+            .connect_timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .no_gzip()
+            .no_brotli()
+            .build()
+            .expect("download http client")
+    })
+}
+
+/// Если за это время не пришло ни байта — считаем соединение зависшим и пробуем докачать.
+const STALL_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_ATTEMPTS: u64 = 6;
+
 fn headers_req(url: &str, h: &Headers) -> reqwest::RequestBuilder {
-    let mut r = http().get(url).timeout(std::time::Duration::from_secs(60));
+    let mut r = dl_http().get(url);
     for (k, v) in h {
         r = r.header(k.as_str(), v.as_str());
     }
@@ -110,13 +133,41 @@ fn headers_req(url: &str, h: &Headers) -> reqwest::RequestBuilder {
 }
 
 async fn fetch_text(url: &str, h: &Headers) -> Result<String> {
-    let resp = headers_req(url, h).send().await?;
-    if !resp.status().is_success() {
-        return Err(AniError::Http(resp.status().as_u16()));
+    let mut last = AniError::Cancelled;
+    for attempt in 0..3u64 {
+        let res: Result<String> = async {
+            let resp = tokio::time::timeout(Duration::from_secs(30), headers_req(url, h).send())
+                .await
+                .map_err(|_| AniError::Network("таймаут ответа".into()))??;
+            if !resp.status().is_success() {
+                return Err(AniError::Http(resp.status().as_u16()));
+            }
+            let bytes = tokio::time::timeout(Duration::from_secs(30), resp.bytes())
+                .await
+                .map_err(|_| AniError::Network("таймаут чтения".into()))??;
+            Ok(crate::util::decode_body(&bytes))
+        }
+        .await;
+        match res {
+            Ok(t) => return Ok(t),
+            // Клиентские ошибки (403/404) повторять бессмысленно.
+            Err(AniError::Http(c)) if (400..500).contains(&c) && c != 408 && c != 429 => return Err(AniError::Http(c)),
+            Err(e) => {
+                last = e;
+                tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await;
+            }
+        }
     }
-    Ok(resp.text().await?)
+    Err(last)
 }
 
+/// Общий размер из `Content-Range: bytes 100-999/1000`.
+fn total_from_content_range(v: &str) -> Option<u64> {
+    v.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok())
+}
+
+/// Скачивает файл во временный `*.part` с докачкой (`Range`) и атомарным переименованием.
+/// `on_bytes(скачано_всего, размер_файла)` вызывается по мере поступления данных.
 async fn download_file(
     url: &str,
     h: &Headers,
@@ -124,36 +175,69 @@ async fn download_file(
     cancel: &AtomicBool,
     mut on_bytes: impl FnMut(u64, Option<u64>) + Send,
 ) -> Result<u64> {
+    // Уже скачанный ранее файл (докачка HLS после сбоя) повторно не качаем.
+    if let Ok(m) = tokio::fs::metadata(dest).await {
+        if m.len() > 0 {
+            on_bytes(m.len(), Some(m.len()));
+            return Ok(m.len());
+        }
+    }
+    let tmp = dest.with_extension("part");
     let mut last = AniError::Cancelled;
-    for attempt in 0..3u64 {
+    for attempt in 0..MAX_ATTEMPTS {
         if cancel.load(Ordering::SeqCst) {
             return Err(AniError::Cancelled);
         }
-
         let result: Result<u64> = async {
-            let mut resp = headers_req(url, h).send().await?;
-            if !resp.status().is_success() {
-                return Err(AniError::Http(resp.status().as_u16()));
+            let have = tokio::fs::metadata(&tmp).await.map(|m| m.len()).unwrap_or(0);
+            let mut req = headers_req(url, h);
+            if have > 0 {
+                req = req.header("Range", format!("bytes={have}-"));
             }
-
-            let total_len = resp.content_length();
-            let tmp = dest.with_extension("part");
-            let mut file = tokio::fs::File::create(&tmp).await?;
-            let mut total = 0u64;
-            // Сбрасываем счётчик при повторной попытке, чтобы прогресс не превысил 100%.
-            on_bytes(0, total_len);
-
-            while let Some(chunk) = resp.chunk().await? {
+            let mut resp = tokio::time::timeout(STALL_TIMEOUT, req.send())
+                .await
+                .map_err(|_| AniError::Network("таймаут ответа сервера".into()))??;
+            let status = resp.status().as_u16();
+            if status == 416 && have > 0 {
+                // Файл уже докачан целиком.
+                tokio::fs::rename(&tmp, dest).await?;
+                return Ok(have);
+            }
+            if !(status == 200 || status == 206) {
+                return Err(AniError::Http(status));
+            }
+            let (mut file, mut total, total_len) = if status == 206 && have > 0 {
+                let len = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(total_from_content_range);
+                let f = tokio::fs::OpenOptions::new().append(true).open(&tmp).await?;
+                (f, have, len)
+            } else {
+                // Сервер не поддерживает Range (или это первая попытка) — качаем с начала.
+                (tokio::fs::File::create(&tmp).await?, 0u64, resp.content_length())
+            };
+            on_bytes(total, total_len);
+            loop {
+                let chunk = tokio::time::timeout(STALL_TIMEOUT, resp.chunk())
+                    .await
+                    .map_err(|_| AniError::Network("поток данных завис".into()))??;
+                let Some(chunk) = chunk else { break };
                 if cancel.load(Ordering::SeqCst) {
                     return Err(AniError::Cancelled);
                 }
                 file.write_all(&chunk).await?;
                 total += chunk.len() as u64;
-                on_bytes(chunk.len() as u64, total_len);
+                on_bytes(total, total_len);
             }
-
             file.flush().await?;
             drop(file);
+            if let Some(expected) = total_len {
+                if total < expected {
+                    // Соединение закрылось раньше времени — повторим с докачкой.
+                    return Err(AniError::Network(format!("получено {total} из {expected} байт")));
+                }
+            }
+            if total == 0 {
+                return Err(AniError::Network("пустой ответ".into()));
+            }
             tokio::fs::rename(&tmp, dest).await?;
             Ok(total)
         }
@@ -162,20 +246,42 @@ async fn download_file(
         match result {
             Ok(n) => return Ok(n),
             Err(AniError::Cancelled) => return Err(AniError::Cancelled),
+            Err(AniError::Http(c)) if (400..500).contains(&c) && c != 408 && c != 429 => return Err(AniError::Http(c)),
             Err(e) => {
                 last = e;
-                tokio::time::sleep(std::time::Duration::from_millis(700 * (attempt + 1))).await;
+                tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
             }
         }
     }
     Err(last)
 }
 
+/// Расширение сегмента по его URL (нужно mpv/ffmpeg: HLS-демуксер проверяет список расширений).
+fn segment_ext(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let ext = path.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "m4s" => "m4s",
+        "mp4" => "mp4",
+        "m4v" => "m4v",
+        "m4a" => "m4a",
+        "aac" => "aac",
+        "mp3" => "mp3",
+        "cmfv" => "m4s",
+        "cmfa" => "m4s",
+        _ => "ts",
+    }
+}
+
 /// Разбор media-плейлиста: возвращает переписанный плейлист и список (url, локальное имя).
+/// Ключи (`.key`) и init-сегменты (`.mp4`) получают понятные расширения, а в конец плейлиста
+/// добавляется `#EXT-X-ENDLIST`, чтобы плеер считал загруженную серию обычным видео
+/// с длительностью и перемоткой.
 pub fn localize_playlist(text: &str, base: &str) -> (String, Vec<(String, String)>) {
     let mut out = String::new();
     let mut files: Vec<(String, String)> = Vec::new();
     let mut n = 0usize;
+    let mut has_end = false;
     for line in text.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -186,7 +292,8 @@ pub fn localize_playlist(text: &str, base: &str) -> (String, Vec<(String, String
                 let rest = &t[start + 5..];
                 if let Some(end) = rest.find('"') {
                     let uri = &rest[..end];
-                    let name = format!("aux{n}.bin");
+                    let ext = if t.starts_with("#EXT-X-KEY") { "key" } else { "mp4" };
+                    let name = format!("aux{n}.{ext}");
                     n += 1;
                     files.push((absolutize(uri, base), name.clone()));
                     out.push_str(&format!("{}URI=\"{name}\"{}\n", &t[..start], &rest[end + 1..]));
@@ -196,15 +303,22 @@ pub fn localize_playlist(text: &str, base: &str) -> (String, Vec<(String, String
             out.push_str(t);
             out.push('\n');
         } else if t.starts_with('#') {
+            if t.starts_with("#EXT-X-ENDLIST") {
+                has_end = true;
+            }
             out.push_str(t);
             out.push('\n');
         } else {
-            let name = format!("seg{n:05}.ts");
+            let abs = absolutize(t, base);
+            let name = format!("seg{n:05}.{}", segment_ext(&abs));
             n += 1;
-            files.push((absolutize(t, base), name.clone()));
+            files.push((abs, name.clone()));
             out.push_str(&name);
             out.push('\n');
         }
+    }
+    if !has_end && !files.is_empty() {
+        out.push_str("#EXT-X-ENDLIST\n");
     }
     (out, files)
 }
@@ -286,12 +400,17 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
         e.status = DlStatus::Running;
         put(&e);
         on_update(e.clone());
-        let result = run(&req.stream, &dir, &path, &flag, &mut |progress, bytes| {
-            e.progress = progress;
-            e.bytes = bytes;
-            on_update(e.clone());
-        })
-        .await;
+        let result = if flag.load(Ordering::SeqCst) {
+            // Отменили, пока загрузка стояла в очереди.
+            Err(AniError::Cancelled)
+        } else {
+            run(&req.stream, &dir, &path, &flag, &mut |progress, bytes| {
+                e.progress = progress;
+                e.bytes = bytes;
+                on_update(e.clone());
+            })
+            .await
+        };
         let result = if flag.load(Ordering::SeqCst) { Err(AniError::Cancelled) } else { result };
         match result {
             Ok(bytes) => {
@@ -305,7 +424,8 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
                 e.error = err.to_string();
             }
         }
-        if e.status != DlStatus::Done {
+        // При ошибке файлы остаются на диске: повторный запуск докачает уже полученные части.
+        if e.status == DlStatus::Cancelled {
             let _ = std::fs::remove_dir_all(&dir);
         }
         if e.status == DlStatus::Cancelled {
@@ -321,6 +441,7 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
 }
 
 async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &Arc<AtomicBool>, on_progress: &mut (dyn FnMut(f64, u64) + Send)) -> Result<u64> {
+    std::fs::create_dir_all(dir)?;
     match stream.kind {
         StreamKind::Hls => {
             let mut url = stream.url.clone();
@@ -329,13 +450,19 @@ async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &Arc<AtomicBool>,
                 url = best_variant(&text, &url).ok_or_else(|| AniError::Parse("в мастер-плейлисте нет вариантов".into()))?;
                 text = fetch_text(&url, &stream.headers).await?;
             }
+            if !text.contains("#EXTM3U") {
+                return Err(AniError::Parse("ответ не похож на HLS-плейлист".into()));
+            }
+            if text.contains("#EXT-X-BYTERANGE") {
+                return Err(AniError::Unsupported("HLS с byte-range не поддерживается".into()));
+            }
             let (local, files) = localize_playlist(&text, &url);
             if files.is_empty() {
                 return Err(AniError::Parse("плейлист пуст".into()));
             }
             let total = files.len();
-            // Одновременно качаем несколько сегментов вместо последовательной загрузки.
-            let sem = Arc::new(tokio::sync::Semaphore::new(6));
+            // Несколько сегментов параллельно; уже скачанные (после сбоя) пропускаются.
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
             let mut set = tokio::task::JoinSet::new();
             for (u, name) in files {
                 let (sem, headers, dest, cancel) = (sem.clone(), stream.headers.clone(), dir.join(&name), cancel.clone());
@@ -351,7 +478,8 @@ async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &Arc<AtomicBool>,
                     Ok(Ok(n)) => {
                         done += 1;
                         bytes += n;
-                        on_progress(done as f64 / total as f64, bytes);
+                        // 99% максимум до записи плейлиста — «готово» ставится только после него.
+                        on_progress((done as f64 / total as f64).min(0.99), bytes);
                     }
                     Ok(Err(e)) => {
                         set.abort_all();
@@ -363,30 +491,24 @@ async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &Arc<AtomicBool>,
                     }
                 }
             }
-            tokio::fs::write(path, local).await?;
+            // Плейлист пишем в последнюю очередь и атомарно: он служит признаком полной загрузки.
+            let tmp = path.with_extension("m3u8.part");
+            tokio::fs::write(&tmp, local).await?;
+            tokio::fs::rename(&tmp, path).await?;
+            on_progress(1.0, bytes);
             Ok(bytes)
         }
         StreamKind::Mp4 | StreamKind::Unknown | StreamKind::Dash => {
             if stream.kind == StreamKind::Dash {
                 return Err(AniError::Unsupported("загрузка DASH не поддерживается".into()));
             }
-            let mut got = 0u64;
-            let mut last_pct = -1i32;
-            let n = download_file(&stream.url, &stream.headers, path, cancel, |b, len| {
-                if b == 0 {
-                    got = 0;
-                    last_pct = -1;
-                    on_progress(0.0, 0);
-                    return;
-                }
-                got += b;
-                if let Some(total) = len.filter(|t| *t > 0) {
-                    let frac = (got as f64 / total as f64).min(1.0);
-                    let pct = (frac * 100.0) as i32;
-                    if pct != last_pct {
-                        last_pct = pct;
-                        on_progress(frac, got);
-                    }
+            let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+            let n = download_file(&stream.url, &stream.headers, path, cancel, |done, len| {
+                let finished = len.map(|t| done >= t).unwrap_or(false);
+                if finished || last_emit.elapsed() >= Duration::from_millis(250) {
+                    last_emit = std::time::Instant::now();
+                    let frac = len.filter(|t| *t > 0).map(|t| (done as f64 / t as f64).min(0.99)).unwrap_or(0.0);
+                    on_progress(frac, done);
                 }
             })
             .await?;
@@ -394,6 +516,23 @@ async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &Arc<AtomicBool>,
             Ok(n)
         }
     }
+}
+
+/// Загрузки, прерванные закрытием приложения, остаются в базе со статусом «в очереди/идёт».
+/// Без этого такие записи висели навсегда, а повторное нажатие «скачать» отвечало «уже загружается».
+/// Вызывать один раз при старте: записи помечаются ошибкой, частично скачанные файлы сохраняются для докачки.
+pub fn recover_interrupted() -> usize {
+    let active = cancel_flags().lock();
+    let mut fixed = 0;
+    for mut e in list() {
+        if matches!(e.status, DlStatus::Queued | DlStatus::Running) && !active.contains_key(&e.id) {
+            e.status = DlStatus::Failed;
+            e.error = "прервано — нажмите «скачать» ещё раз, чтобы докачать".into();
+            put(&e);
+            fixed += 1;
+        }
+    }
+    fixed
 }
 
 /// Размер всех загрузок на диске.
@@ -411,15 +550,128 @@ mod tests {
         let (out, files) = localize_playlist(pl, "https://cdn/a/index.m3u8");
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].0, "https://cdn/a/key.bin");
-        assert!(out.contains("URI=\"aux0.bin\""));
+        assert!(out.contains("URI=\"aux0.key\"));
         assert!(out.contains("seg00001.ts"));
         assert!(out.contains("#EXT-X-ENDLIST"));
         assert_eq!(files[2].0, "https://cdn/a/2.ts");
     }
 
     #[test]
+    fn playlist_gets_endlist_and_extensions() {
+        let pl = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?x=1\"\n#EXTINF:4.0,\nhttps://cdn/a/1.m4s?token=abc\n#EXTINF:4.0,\nhttps://cdn/a/2\n";
+        let (out, files) = localize_playlist(pl, "https://cdn/a/index.m3u8");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].1, "aux0.mp4");
+        assert_eq!(files[1].1, "seg00001.m4s");
+        assert_eq!(files[2].1, "seg00002.ts");
+        assert!(out.trim_end().ends_with("#EXT-X-ENDLIST"));
+    }
+
+    #[test]
+    fn content_range_total() {
+        assert_eq!(total_from_content_range("bytes 100-999/1000"), Some(1000));
+        assert_eq!(total_from_content_range("bytes */*"), None);
+    }
+
+    #[test]
     fn picks_best_variant() {
         let m = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\nhigh.m3u8\n";
         assert_eq!(best_variant(m, "https://c/x/master.m3u8").unwrap(), "https://c/x/high.m3u8");
+    }
+
+    // ───── интеграционные проверки на локальном HTTP-сервере ─────
+
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// Мини-сервер: `/v.mp4` обрывает первое соединение на полпути и умеет `Range`,
+    /// `/index.m3u8` отдаёт плейлист из трёх сегментов, `/segN.ts` — данные сегмента.
+    async fn mock_server(body: Arc<Vec<u8>>, hits: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let (body, hits) = (body.clone(), hits.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let range = req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim_end_matches('-').trim().parse::<usize>().unwrap_or(0)));
+                    let reply: Vec<u8>;
+                    if path == "/v.mp4" {
+                        let nth = hits.fetch_add(1, Ordering::SeqCst);
+                        let start = range.unwrap_or(0);
+                        let part = &body[start..];
+                        let mut head = if range.is_some() {
+                            format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() - 1, body.len(), part.len())
+                        } else {
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", part.len())
+                        }
+                        .into_bytes();
+                        if nth == 0 {
+                            head.extend_from_slice(&part[..part.len() / 3]); // обрыв
+                        } else {
+                            head.extend_from_slice(part);
+                        }
+                        reply = head;
+                    } else if path == "/index.m3u8" {
+                        let pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXTINF:4,\nseg2.ts\n#EXT-X-ENDLIST\n";
+                        reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pl}", pl.len()).into_bytes();
+                    } else {
+                        let mut head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 5000).into_bytes();
+                        head.extend(std::iter::repeat(7u8).take(5000));
+                        reply = head;
+                    }
+                    let _ = sock.write_all(&reply).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("anilot-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn mp4_resumes_after_dropped_connection() {
+        let body: Arc<Vec<u8>> = Arc::new((0..300_000u32).map(|i| (i % 251) as u8).collect());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = mock_server(body.clone(), hits.clone()).await;
+        let dir = tmp_dir("mp4");
+        let dest = dir.join("video.mp4");
+        let cancel = AtomicBool::new(false);
+        let n = download_file(&format!("{base}/v.mp4"), &Headers::default(), &dest, &cancel, |_, _| {}).await.expect("download");
+        assert_eq!(n as usize, body.len());
+        assert_eq!(std::fs::read(&dest).unwrap(), *body, "файл после докачки должен совпасть байт в байт");
+        assert!(hits.load(Ordering::SeqCst) >= 2, "должна быть повторная попытка с Range");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hls_downloads_all_segments_and_writes_local_playlist() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = mock_server(Arc::new(vec![]), hits).await;
+        let dir = tmp_dir("hls");
+        let path = dir.join("index.m3u8");
+        let stream = Stream { url: format!("{base}/index.m3u8"), quality: "720".into(), kind: StreamKind::Hls, headers: Headers::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut last = 0.0;
+        let bytes = run(&stream, &dir, &path, &cancel, &mut |p, _| last = p).await.expect("hls");
+        assert_eq!(bytes, 15_000);
+        assert_eq!(last, 1.0);
+        let pl = std::fs::read_to_string(&path).unwrap();
+        assert!(pl.contains("seg00000.ts") && pl.contains("seg00002.ts") && pl.contains("#EXT-X-ENDLIST"));
+        for i in 0..3 {
+            assert!(dir.join(format!("seg{i:05}.ts")).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
