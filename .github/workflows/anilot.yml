@@ -15,11 +15,11 @@ on:
 permissions:
   contents: write
 
-# Не отменяем текущий релиз из-за следующего коммита. Храним очередь запусков
-# для одного ref, иначе сборка iOS часто не успевала получить macOS runner.
+# Не отменяем уже выполняющуюся сборку при новом коммите.
+# Остаётся не более одного ожидающего запуска — самый свежий.
 concurrency:
   group: anilot-${{ github.ref }}
-  queue: max
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
