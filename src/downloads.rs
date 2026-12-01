@@ -609,7 +609,7 @@ mod tests {
         let (out, files) = localize_playlist(pl, "https://cdn/a/index.m3u8");
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].0, "https://cdn/a/key.bin");
-        assert!(out.contains("URI=\"aux0.key\"));
+        assert!(out.contains("URI=\"aux0.key\""));
         assert!(out.contains("seg00001.ts"));
         assert!(out.contains("#EXT-X-ENDLIST"));
         assert_eq!(files[2].0, "https://cdn/a/2.ts");
