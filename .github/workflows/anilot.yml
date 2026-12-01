@@ -15,9 +15,11 @@ on:
 permissions:
   contents: write
 
+# Не отменяем текущий релиз из-за следующего коммита. Храним очередь запусков
+# для одного ref, иначе сборка iOS часто не успевала получить macOS runner.
 concurrency:
   group: anilot-${{ github.ref }}
-  cancel-in-progress: true
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,6 +40,59 @@ jobs:
           sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev libgl1-mesa-dev libxcursor-dev libxrandr-dev libxi-dev
       - run: cargo test --all-targets --locked
+
+  # ───────────────────────── iOS ─────────────────────────
+  ios:
+    name: iOS (.ipa, unsigned)
+    # iOS ставим первым и не ждём Linux-тесты: сборка может идти параллельно.
+    # Intel runner уже успешно использован для универсальной сборки macOS в этом workflow.
+    runs-on: macos-26-intel
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin anilot --target aarch64-apple-ios
+      - name: Package IPA
+        run: |
+          set -e
+          APP=Payload/AniLot.app
+          mkdir -p "$APP"
+          cp target/aarch64-apple-ios/release/anilot "$APP/anilot"
+          cat > "$APP/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>AniLot</string>
+            <key>CFBundleDisplayName</key><string>AniLot</string>
+            <key>CFBundleIdentifier</key><string>org.aateam.AniLot</string>
+            <key>CFBundleExecutable</key><string>anilot</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>11.0.0</string>
+            <key>CFBundleVersion</key><string>11</string>
+            <key>MinimumOSVersion</key><string>15.0</string>
+            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+            <key>UIRequiresFullScreen</key><true/>
+            <key>UIBackgroundModes</key><array><string>audio</string></array>
+            <key>LSApplicationQueriesSchemes</key><array><string>vlc</string><string>vlc-x-callback</string><string>outplayer</string><string>nplayer-http</string><string>nplayer-https</string></array>
+            <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+          </dict></plist>
+          EOF
+          if [ -f assets/icon.png ]; then
+            sips -z 180 180 assets/icon.png --out "$APP/AppIcon60x60@3x.png" >/dev/null
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist" || true
+          fi
+          zip -qry AniLot-iOS.ipa Payload
+          unzip -l AniLot-iOS.ipa | tail -n 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: AniLot-iOS.ipa
+
 
   # ───────────────────────── Linux ─────────────────────────
   linux:
@@ -209,25 +264,36 @@ jobs:
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
           set -o pipefail
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "build-tools;34.0.0"
+          NDK_VERSION="30.0.16248370"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-34" "build-tools;34.0.0" "ndk;$NDK_VERSION"
           ANDROID_JAR="$SDK_ROOT/platforms/android-34/android.jar"
+          ANDROID_NDK_ROOT="$SDK_ROOT/ndk/$NDK_VERSION"
           if [ ! -s "$ANDROID_JAR" ]; then
             echo "::error::Android platform android-34 was not installed: $ANDROID_JAR is missing"
             find "$SDK_ROOT/platforms" -maxdepth 3 -type f -name android.jar -print 2>/dev/null || true
             exit 1
           fi
+          if [ ! -x "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ]; then
+            echo "::error::Android NDK $NDK_VERSION was not installed correctly: $ANDROID_NDK_ROOT"
+            exit 1
+          fi
           {
             echo "ANDROID_HOME=$SDK_ROOT"
             echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_ROOT"
             echo "ANDROID_PLATFORM=android-34"
+            echo "ANDROID_MIN_SDK_VERSION=26"
             echo "ANDROID_JAR=$ANDROID_JAR"
           } >> "$GITHUB_ENV"
           echo "Using Android platform: $ANDROID_JAR"
+          echo "Using Android NDK: $ANDROID_NDK_ROOT"
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build native library (Slint + Rust)
         run: |
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+          # Slint requires Android API 26+. Set cargo-ndk's target triple to the same min API.
+          cargo ndk --platform 26 -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o android/app/src/main/jniLibs \
             build --release --lib --no-default-features --features android
       - name: Launcher icons
@@ -266,57 +332,6 @@ jobs:
         with:
           name: android
           path: AniLot-android.apk
-
-  # ───────────────────────── iOS ─────────────────────────
-  ios:
-    name: iOS (.ipa, unsigned)
-    needs: test
-    runs-on: macos-26
-    env:
-      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --bin anilot --target aarch64-apple-ios
-      - name: Package IPA
-        run: |
-          set -e
-          APP=Payload/AniLot.app
-          mkdir -p "$APP"
-          cp target/aarch64-apple-ios/release/anilot "$APP/anilot"
-          cat > "$APP/Info.plist" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>AniLot</string>
-            <key>CFBundleDisplayName</key><string>AniLot</string>
-            <key>CFBundleIdentifier</key><string>org.aateam.AniLot</string>
-            <key>CFBundleExecutable</key><string>anilot</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>11.0.0</string>
-            <key>CFBundleVersion</key><string>11</string>
-            <key>MinimumOSVersion</key><string>15.0</string>
-            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
-            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
-            <key>UIRequiresFullScreen</key><true/>
-            <key>UIBackgroundModes</key><array><string>audio</string></array>
-            <key>LSApplicationQueriesSchemes</key><array><string>vlc</string><string>vlc-x-callback</string><string>outplayer</string><string>nplayer-http</string><string>nplayer-https</string></array>
-            <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
-          </dict></plist>
-          EOF
-          if [ -f assets/icon.png ]; then
-            sips -z 180 180 assets/icon.png --out "$APP/AppIcon60x60@3x.png" >/dev/null
-            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist" || true
-          fi
-          zip -qry AniLot-iOS.ipa Payload
-          unzip -l AniLot-iOS.ipa | tail -n 5
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ios
-          path: AniLot-iOS.ipa
 
   # ───────────────────────── релиз ─────────────────────────
   release:
