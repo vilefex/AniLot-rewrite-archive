@@ -1,0 +1,1543 @@
+// AniLot — интерфейс на Slint. Один набор экранов для Windows, Linux, macOS, Android и iOS.
+import { LineEdit, ScrollView, ListView, ComboBox, Switch } from "std-widgets.slint";
+
+export struct Card { id: int, title: string, subtitle: string, poster: image }
+export struct EpisodeRow { position: int, name: string, watched: bool, downloaded: bool }
+export struct ChoiceRow { id: int, name: string }
+export struct DownloadRow { id: string, title: string, subtitle: string, progress: float, status: string }
+
+export struct SettingsData {
+    theme: string,
+    accent: string,
+    display-style: string,
+    player: string,
+    quality: string,
+    skip-seconds: string,
+    auto-next: bool,
+    remember-source: bool,
+    remember-position: bool,
+    aniskip: bool,
+    aniskip-auto: bool,
+    image-mode: string,
+    image-proxy: string,
+    api-connection: string,
+    shiki-client-id: string,
+    shiki-client-secret: string,
+    shiki-sync-progress: bool,
+    shiki-nick: string,
+    notify-new-episodes: bool,
+    check-updates: bool,
+}
+
+export global Theme {
+    in-out property <bool> dark: true;
+    in-out property <color> accent: #ff8a00;
+    out property <color> accent-soft: accent.with-alpha(0.16);
+    out property <color> on-accent: #000000;
+    out property <color> bg: dark ? #0d0d0f : #f4f4f6;
+    out property <color> surface: dark ? #19191d : #ffffff;
+    out property <color> surface2: dark ? #26262c : #e8e8ee;
+    out property <color> border: dark ? #2b2b32 : #dcdce4;
+    out property <color> text: dark ? #f3f3f6 : #17171a;
+    out property <color> muted: dark ? #9c9ca8 : #6b6b75;
+}
+
+// ───────────────────────── базовые элементы ─────────────────────────
+
+component Pill inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    callback clicked;
+    height: 38px;
+    border-radius: 19px;
+    background: root.primary ? (ta.has-hover ? Theme.accent.brighter(0.12) : Theme.accent)
+        : (root.active ? Theme.accent-soft : (ta.has-hover ? Theme.surface2 : transparent));
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.active ? Theme.accent : Theme.border;
+    HorizontalLayout {
+        padding-left: 15px;
+        padding-right: 15px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.primary ? Theme.on-accent : (root.active ? Theme.accent : Theme.text);
+            vertical-alignment: center;
+            font-weight: 600;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Круглая кнопка с нарисованной иконкой (не зависит от шрифтов).
+component IconButton inherits Rectangle {
+    // play, pause, next, back, close, download, fullscreen, more, text
+    in property <string> kind: "text";
+    in property <string> label;
+    in property <bool> prominent: false;
+    in property <color> tint: #ffffff;
+    in property <color> hover-bg: #ffffff26;
+    in property <length> icon-size: 18px;
+    callback clicked;
+    callback activity;
+    width: 42px;
+    height: 42px;
+    border-radius: self.width / 2;
+    property <color> fg: root.prominent ? Theme.on-accent : root.tint;
+    background: root.prominent ? (ta.has-hover ? Theme.accent.brighter(0.15) : Theme.accent)
+        : (ta.has-hover ? root.hover-bg : transparent);
+
+    if root.kind == "text" : Text {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        text: root.label;
+        color: root.fg;
+        font-size: 12px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.kind == "play" : Path {
+        x: (parent.width - self.width) / 2 + 1px; y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: root.icon-size;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M 2 0.5 L 9.5 5 L 2 9.5 Z";
+        fill: root.fg;
+    }
+    if root.kind == "pause" : Rectangle {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: root.icon-size;
+        Rectangle { x: parent.width * 0.16; y: parent.height * 0.08; width: parent.width * 0.27; height: parent.height * 0.84; background: root.fg; border-radius: 1px; }
+        Rectangle { x: parent.width * 0.57; y: parent.height * 0.08; width: parent.width * 0.27; height: parent.height * 0.84; background: root.fg; border-radius: 1px; }
+    }
+    if root.kind == "next" : Path {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: root.icon-size;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M 0.5 0.5 L 7 5 L 0.5 9.5 Z M 8 0.5 L 9.5 0.5 L 9.5 9.5 L 8 9.5 Z";
+        fill: root.fg;
+    }
+    if root.kind == "back" : Path {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: root.icon-size;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M 6.5 1 L 2.5 5 L 6.5 9";
+        stroke: root.fg; stroke-width: 2px;
+    }
+    if root.kind == "close" : Path {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: root.icon-size * 0.8; height: root.icon-size * 0.8;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5";
+        stroke: root.fg; stroke-width: 2px;
+    }
+    if root.kind == "download" : Path {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: root.icon-size; height: root.icon-size;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M 5 1 L 5 6.5 M 2.5 4.5 L 5 7 L 7.5 4.5 M 1.5 9 L 8.5 9";
+        stroke: root.fg; stroke-width: 1.8px;
+    }
+    if root.kind == "fullscreen" : Path {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: root.icon-size * 0.9; height: root.icon-size * 0.9;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M 1 3.5 L 1 1 L 3.5 1 M 6.5 1 L 9 1 L 9 3.5 M 9 6.5 L 9 9 L 6.5 9 M 3.5 9 L 1 9 L 1 6.5";
+        stroke: root.fg; stroke-width: 1.8px;
+    }
+    if root.kind == "more" : Rectangle {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: 20px; height: 4px;
+        Rectangle { x: 0px; width: 4px; height: 4px; border-radius: 2px; background: root.fg; }
+        Rectangle { x: 8px; width: 4px; height: 4px; border-radius: 2px; background: root.fg; }
+        Rectangle { x: 16px; width: 4px; height: 4px; border-radius: 2px; background: root.fg; }
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.move) { root.activity(); }
+        }
+    }
+}
+
+component CardTile inherits Rectangle {
+    in property <Card> item;
+    in property <bool> table: false;
+    callback clicked;
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: parent.width - 12px;
+        height: parent.height - 12px;
+        border-radius: 12px;
+        background: Theme.surface;
+        border-width: ta.has-hover ? 2px : 0px;
+        border-color: Theme.accent;
+        clip: true;
+        if !root.table : VerticalLayout {
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.surface2;
+                Image { width: parent.width; height: parent.height; source: root.item.poster; image-fit: cover; }
+            }
+            Rectangle {
+                height: 48px;
+                Text {
+                    x: 8px; y: 5px;
+                    width: parent.width - 16px;
+                    height: parent.height - 8px;
+                    text: root.item.title;
+                    color: Theme.text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+            }
+        }
+        if root.table : HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 64px;
+                background: Theme.surface2;
+                Image { width: parent.width; height: parent.height; source: root.item.poster; image-fit: cover; }
+            }
+            VerticalLayout {
+                alignment: center;
+                padding-right: 10px;
+                spacing: 4px;
+                Text { text: root.item.title; color: Theme.text; font-size: 14px; font-weight: 700; wrap: word-wrap; overflow: elide; }
+                Text { text: root.item.subtitle; color: Theme.muted; font-size: 12px; wrap: word-wrap; overflow: elide; }
+            }
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component CardGrid inherits Rectangle {
+    in property <[Card]> cards;
+    in property <bool> table: false;
+    in property <bool> more: false;
+    callback open(int);
+    callback load-more();
+    property <int> cols: root.table ? 1 : max(2, floor(root.width / 150px));
+    property <length> cw: root.width / root.cols;
+    property <length> ch: root.table ? 96px : root.cw * 1.6;
+    ScrollView {
+        content-height: ceil(root.cards.length / root.cols) * root.ch + (root.more ? 64px : 0px);
+        for card[i] in root.cards : CardTile {
+            x: mod(i, root.cols) * root.cw;
+            y: floor(i / root.cols) * root.ch;
+            width: root.cw;
+            height: root.ch;
+            item: card;
+            table: root.table;
+            clicked => { root.open(card.id); }
+        }
+        if root.more : Pill {
+            x: (root.width - self.width) / 2;
+            y: ceil(root.cards.length / root.cols) * root.ch + 14px;
+            text: "Показать ещё";
+            clicked => { root.load-more(); }
+        }
+    }
+}
+
+component RailItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked;
+    height: 44px;
+    border-radius: 12px;
+    background: root.selected ? Theme.accent-soft : (ta.has-hover ? Theme.surface2 : transparent);
+    HorizontalLayout {
+        padding-left: 14px;
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.accent : Theme.text;
+            font-weight: root.selected ? 800 : 500;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component TabItem inherits Rectangle {
+    in property <string> label;
+    in property <string> short;
+    in property <bool> selected;
+    callback clicked;
+    Rectangle {
+        y: 0px;
+        x: (parent.width - self.width) / 2;
+        width: root.selected ? 28px : 0px;
+        height: 3px;
+        border-radius: 2px;
+        background: Theme.accent;
+        animate width { duration: 150ms; }
+    }
+    VerticalLayout {
+        alignment: center;
+        Text {
+            text: (root.width < 78px && root.short != "") ? root.short : root.label;
+            horizontal-alignment: center;
+            overflow: elide;
+            font-size: root.width < 78px ? 10px : 12px;
+            font-weight: root.selected ? 800 : 500;
+            color: root.selected ? Theme.accent : (ta.has-hover ? Theme.text : Theme.muted);
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component SectionTitle inherits Text {
+    color: Theme.accent;
+    font-size: 12px;
+    font-weight: 800;
+}
+
+// ───────────────────────── плеер: элементы ─────────────────────────
+
+component SeekBar inherits Rectangle {
+    in property <float> value;
+    in property <float> maximum;
+    out property <bool> dragging: false;
+    callback seek(float);
+    callback activity();
+    property <float> drag-ratio: 0.0;
+    property <float> ratio: root.dragging ? root.drag-ratio : (root.maximum > 0 ? min(1.0, root.value / root.maximum) : 0.0);
+    height: 30px;
+
+    pure function fmt(t: float) -> string {
+        if (t < 0) { return "0:00"; }
+        if (Math.mod(Math.floor(t), 60) < 10) {
+            return "\{Math.floor(t / 60)}:0\{Math.mod(Math.floor(t), 60)}";
+        }
+        return "\{Math.floor(t / 60)}:\{Math.mod(Math.floor(t), 60)}";
+    }
+
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: (ta.has-hover || root.dragging) ? 6px : 4px;
+        border-radius: self.height / 2;
+        background: #ffffff40;
+        animate height { duration: 100ms; }
+        Rectangle {
+            x: 0px;
+            width: parent.width * root.ratio;
+            border-radius: parent.border-radius;
+            background: Theme.accent;
+        }
+    }
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Theme.accent;
+        x: clamp(root.width * root.ratio - 7px, 0px, root.width - 14px);
+        y: (parent.height - self.height) / 2;
+        visible: ta.has-hover || root.dragging;
+    }
+    if root.dragging : Rectangle {
+        width: 60px;
+        height: 24px;
+        border-radius: 6px;
+        background: #000000d0;
+        x: clamp(root.width * root.ratio - 30px, 0px, root.width - 60px);
+        y: -30px;
+        Text {
+            width: parent.width; height: parent.height;
+            text: root.fmt(root.maximum * root.drag-ratio);
+            color: #ffffff;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.dragging = true;
+                root.drag-ratio = clamp(self.mouse-x / self.width, 0.0, 1.0);
+            } else if (e.kind == PointerEventKind.move) {
+                root.activity();
+                if (root.dragging) {
+                    root.drag-ratio = clamp(self.mouse-x / self.width, 0.0, 1.0);
+                }
+            } else if (root.dragging && e.kind == PointerEventKind.up) {
+                root.drag-ratio = clamp(self.mouse-x / self.width, 0.0, 1.0);
+                root.dragging = false;
+                root.seek(root.maximum * root.drag-ratio);
+            } else if (root.dragging && e.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+    }
+}
+
+// Строка выпадающей панели плеера.
+component OptionRow inherits Rectangle {
+    in property <string> text;
+    in property <string> trailing;
+    in property <bool> selected: false;
+    in property <bool> chevron: false;
+    callback clicked;
+    callback activity;
+    height: 46px;
+    border-radius: 10px;
+    background: ta.has-hover ? #ffffff1a : transparent;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.accent : #ffffff;
+            font-weight: root.selected ? 800 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.trailing != "" : Text { text: root.trailing; color: #ffffff99; font-size: 13px; vertical-alignment: center; }
+        if root.chevron : Text { text: "›"; color: #ffffff99; font-size: 20px; vertical-alignment: center; }
+        if root.selected && !root.chevron : Text { text: "✓"; color: Theme.accent; font-weight: 800; vertical-alignment: center; }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.move) { root.activity(); }
+        }
+    }
+}
+
+// ───────────────────────── настройки: элементы ─────────────────────────
+
+component SettingRow inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    min-height: 56px;
+    background: Theme.surface;
+    border-radius: 12px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.label; color: Theme.text; wrap: word-wrap; }
+            if root.hint != "" : Text { text: root.hint; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+        }
+        @children
+    }
+}
+
+component ToggleRow inherits SettingRow {
+    in-out property <bool> checked;
+    callback flipped(bool);
+    Switch {
+        checked: root.checked;
+        toggled => { root.flipped(self.checked); }
+    }
+}
+
+component ComboRow inherits SettingRow {
+    in property <[string]> model;
+    in property <string> current;
+    callback picked(string);
+    ComboBox {
+        width: min(150px, root.width * 0.45);
+        model: root.model;
+        current-value: root.current;
+        selected(v) => { root.picked(v); }
+    }
+}
+
+component FieldRow inherits SettingRow {
+    in property <string> value;
+    in property <length> field-width: 160px;
+    in property <bool> password: false;
+    callback changed(string);
+    LineEdit {
+        width: min(root.field-width, root.width * 0.45);
+        input-type: root.password ? InputType.password : InputType.text;
+        text: root.value;
+        edited(t) => { root.changed(t); }
+    }
+}
+
+component GroupLink inherits Rectangle {
+    in property <string> title;
+    in property <string> summary;
+    callback clicked;
+    height: 66px;
+    border-radius: 14px;
+    background: ta.has-hover ? Theme.surface2 : Theme.surface;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 14px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.title; color: Theme.text; font-size: 15px; font-weight: 700; }
+            Text { text: root.summary; color: Theme.muted; font-size: 12px; overflow: elide; }
+        }
+        Text { text: "›"; color: Theme.muted; font-size: 24px; vertical-alignment: center; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Swatch inherits Rectangle {
+    in property <color> tint;
+    in property <bool> selected;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    background: root.tint;
+    border-width: root.selected ? 3px : 0px;
+    border-color: Theme.text;
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+// ───────────────────────── главное окно ─────────────────────────
+
+export component MainWindow inherits Window {
+    title: "AniLot";
+    preferred-width: 1000px;
+    preferred-height: 720px;
+    min-width: 340px;
+    min-height: 560px;
+    background: Theme.bg;
+
+    in-out property <string> page: "home";
+    in-out property <string> toast;
+    in-out property <bool> busy;
+    in-out property <bool> logged-in;
+    in-out property <[Card]> home-cards;
+    in-out property <[Card]> search-cards;
+    in-out property <[Card]> schedule-cards;
+    in-out property <[Card]> bookmark-cards;
+    in-out property <bool> home-more;
+    in-out property <bool> search-more;
+    in-out property <bool> bookmark-more;
+    in-out property <[string]> schedule-days;
+    in-out property <string> schedule-day-current;
+    in-out property <int> bookmark-status: 1;
+    in-out property <[DownloadRow]> downloads;
+    in-out property <SettingsData> settings;
+    in-out property <string> cache-text;
+    in-out property <string> update-text;
+    in-out property <string> shiki-status;
+    in-out property <string> sync-text;
+    in-out property <float> sync-progress;
+    in-out property <bool> sync-running;
+    in-out property <string> version-text;
+    // Безопасные отступы под вырез/жесты на телефонах (Rust может выставить их из платформы).
+    in-out property <length> safe-top: 0px;
+    in-out property <length> safe-bottom: 0px;
+
+    // страница релиза
+    in-out property <string> rel-title;
+    in-out property <string> rel-meta;
+    in-out property <string> rel-desc;
+    in-out property <string> rel-list;
+    in-out property <image> rel-poster;
+    in-out property <[ChoiceRow]> rel-types;
+    in-out property <[ChoiceRow]> rel-sources;
+    in-out property <[EpisodeRow]> rel-episodes;
+    in-out property <string> rel-type-name;
+    in-out property <string> rel-source-name;
+
+    // плеер
+    in-out property <bool> player-open;
+    in-out property <image> video-frame;
+    in-out property <string> player-title;
+    in-out property <string> player-error;
+    in-out property <string> pos-text: "0:00";
+    in-out property <string> dur-text: "0:00";
+    in-out property <float> position;
+    in-out property <float> duration;
+    in-out property <bool> paused;
+    in-out property <bool> buffering;
+    in-out property <string> subtitle-text;
+    in-out property <bool> skip-visible;
+    in-out property <string> skip-label;
+    in-out property <[string]> quality-list;
+    in-out property <string> quality-current;
+    in-out property <[string]> subtitle-list;
+    in-out property <string> subtitle-current;
+    in-out property <string> speed-current: "1x";
+
+    callback navigate(string);
+    callback open-release(int);
+    callback close-release();
+    callback search(string);
+    callback load-more(string);
+    callback pick-bookmark-status(int);
+    callback pick-schedule-day(string);
+    callback login(string, string);
+    callback logout();
+    callback pick-type(int);
+    callback pick-source(int);
+    callback play-episode(int);
+    callback download-episode(int);
+    callback set-list-status(int);
+    callback player-toggle();
+    callback player-seek(float);
+    callback player-seek-rel(float);
+    callback player-speed(string);
+    callback player-quality(string);
+    callback player-subtitle(string);
+    callback player-skip();
+    callback player-next();
+    callback player-close();
+    callback player-external(string);
+    callback player-share();
+    callback download-open(string);
+    callback download-remove(string);
+    callback settings-changed(SettingsData);
+    callback clear-cache();
+    callback check-updates();
+    callback shiki-connect();
+    callback shiki-code(string);
+    callback shiki-disconnect();
+    callback shiki-import(string);
+    callback shiki-export();
+    callback shiki-cancel();
+    callback open-link(string);
+
+    // ── внутреннее состояние интерфейса ──
+    // группа настроек: "", appearance, playback, aniskip, network, shikimori, account, about
+    property <string> settings-group: "";
+    // меню плеера: "", main, speed, quality, subs, ext
+    property <string> player-menu: "";
+    property <bool> controls-visible: true;
+    property <int> idle-ticks: 0;
+    // боковые поля, чтобы на широком окне контент не растягивался
+    // Адаптивность: от 800px ширины вместо нижних вкладок появляется боковая панель.
+    property <bool> wide: root.width >= 800px;
+    property <length> content-width: root.width - (root.wide ? 210px : 0px);
+    property <length> side: max(14px, (root.content-width - 720px) / 2);
+    property <length> settings-side: max(14px, (root.content-width - 540px) / 2);
+    property <string> group-title:
+        root.settings-group == "appearance" ? "Внешний вид" :
+        root.settings-group == "playback" ? "Воспроизведение" :
+        root.settings-group == "aniskip" ? "Пропуск заставок" :
+        root.settings-group == "network" ? "Сеть и кэш" :
+        root.settings-group == "shikimori" ? "Shikimori" :
+        root.settings-group == "account" ? "Аккаунт Anixart" :
+        root.settings-group == "about" ? "Обновления и о приложении" : "Настройки";
+    property <int> menu-rows:
+        root.player-menu == "main" ? 4 :
+        root.player-menu == "speed" ? 7 :
+        root.player-menu == "quality" ? root.quality-list.length + 1 :
+        root.player-menu == "subs" ? root.subtitle-list.length + 1 : 5;
+
+    function poke() {
+        root.controls-visible = true;
+        root.idle-ticks = 0;
+    }
+
+    HorizontalLayout {
+      if root.wide && root.page != "login" : Rectangle {
+        width: 210px;
+        background: Theme.surface;
+        Rectangle { x: parent.width - 1px; width: 1px; background: Theme.border; }
+        VerticalLayout {
+            padding: 12px;
+            padding-top: 12px + root.safe-top;
+            spacing: 4px;
+            alignment: start;
+            Text { text: "AniLot"; color: Theme.accent; font-size: 22px; font-weight: 900; height: 52px; vertical-alignment: center; x: 6px; }
+            RailItem { label: "Лента"; selected: root.page == "home"; clicked => { root.navigate("home"); } }
+            RailItem { label: "Поиск"; selected: root.page == "search"; clicked => { root.navigate("search"); } }
+            RailItem { label: "Расписание"; selected: root.page == "schedule"; clicked => { root.navigate("schedule"); } }
+            RailItem { label: "Закладки"; selected: root.page == "bookmarks"; clicked => { root.navigate("bookmarks"); } }
+            RailItem { label: "Загрузки"; selected: root.page == "downloads"; clicked => { root.navigate("downloads"); } }
+            RailItem { label: "Настройки"; selected: root.page == "settings"; clicked => { root.settings-group = ""; root.navigate("settings"); } }
+        }
+      }
+      VerticalLayout {
+        horizontal-stretch: 1;
+        padding-top: root.safe-top;
+        // ───── содержимое ─────
+        Rectangle {
+            vertical-stretch: 1;
+
+            if root.page == "home" : VerticalLayout {
+                Rectangle {
+                    height: 56px;
+                    Text { x: 16px; text: "AniLot"; color: Theme.accent; font-size: 24px; font-weight: 900; vertical-alignment: center; }
+                }
+                CardGrid {
+                    cards: root.home-cards;
+                    table: root.settings.display-style == "Таблица";
+                    more: root.home-more;
+                    open(id) => { root.open-release(id); }
+                    load-more => { root.load-more("home"); }
+                }
+            }
+
+            if root.page == "search" : VerticalLayout {
+                spacing: 8px;
+                padding: 12px;
+                LineEdit {
+                    placeholder-text: "Поиск аниме";
+                    accepted(t) => { root.search(t); }
+                }
+                CardGrid {
+                    cards: root.search-cards;
+                    table: root.settings.display-style == "Таблица";
+                    more: root.search-more;
+                    open(id) => { root.open-release(id); }
+                    load-more => { root.load-more("search"); }
+                }
+            }
+
+            if root.page == "schedule" : VerticalLayout {
+                spacing: 8px;
+                padding: 12px;
+                ComboBox {
+                    model: root.schedule-days;
+                    current-value: root.schedule-day-current;
+                    selected(v) => { root.pick-schedule-day(v); }
+                }
+                CardGrid {
+                    cards: root.schedule-cards;
+                    table: true;
+                    open(id) => { root.open-release(id); }
+                }
+            }
+
+            if root.page == "bookmarks" : VerticalLayout {
+                spacing: 8px;
+                padding: 12px;
+                ScrollView {
+                    height: 44px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Pill { text: "Смотрю"; active: root.bookmark-status == 1; clicked => { root.pick-bookmark-status(1); } }
+                        Pill { text: "В планах"; active: root.bookmark-status == 2; clicked => { root.pick-bookmark-status(2); } }
+                        Pill { text: "Готово"; active: root.bookmark-status == 3; clicked => { root.pick-bookmark-status(3); } }
+                        Pill { text: "Отложено"; active: root.bookmark-status == 4; clicked => { root.pick-bookmark-status(4); } }
+                        Pill { text: "Брошено"; active: root.bookmark-status == 5; clicked => { root.pick-bookmark-status(5); } }
+                    }
+                }
+                CardGrid {
+                    cards: root.bookmark-cards;
+                    table: root.settings.display-style == "Таблица";
+                    more: root.bookmark-more;
+                    open(id) => { root.open-release(id); }
+                    load-more => { root.load-more("bookmarks"); }
+                }
+            }
+
+            if root.page == "downloads" : VerticalLayout {
+                padding-left: root.side;
+                padding-right: root.side;
+                padding-top: 14px;
+                padding-bottom: 8px;
+                spacing: 8px;
+                Text { text: "Загрузки"; color: Theme.text; font-size: 22px; font-weight: 800; }
+                if root.downloads.length == 0 : Text {
+                    text: "Скачанных серий пока нет. Откройте релиз и нажмите на стрелку вниз у серии.";
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                ListView {
+                    for d in root.downloads : Rectangle {
+                        height: d.status == "group" ? 40px : 62px;
+                        if d.status == "group" : Text {
+                            text: d.title;
+                            color: Theme.accent;
+                            font-weight: 800;
+                            vertical-alignment: center;
+                        }
+                        if d.status != "group" : Rectangle {
+                            y: 3px;
+                            height: parent.height - 6px;
+                            background: dta.has-hover ? Theme.surface2 : Theme.surface;
+                            border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: d.title; color: Theme.text; font-weight: 600; overflow: elide; }
+                                    Text { text: d.subtitle; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                }
+                                Rectangle {
+                                    width: 44px;
+                                    IconButton {
+                                        x: 0px; y: (parent.height - self.height) / 2;
+                                        kind: "close";
+                                        tint: Theme.muted;
+                                        hover-bg: Theme.surface2;
+                                        clicked => { root.download-remove(d.id); }
+                                    }
+                                }
+                            }
+                            dta := TouchArea {
+                                width: parent.width - 56px;
+                                clicked => { root.download-open(d.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.page == "release" : ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    padding-left: root.side;
+                    padding-right: root.side;
+                    padding-top: 14px;
+                    padding-bottom: 24px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        alignment: start;
+                        Pill { text: "‹  Назад"; clicked => { root.close-release(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Rectangle {
+                            width: 130px;
+                            height: 190px;
+                            border-radius: 14px;
+                            background: Theme.surface2;
+                            clip: true;
+                            Image { width: parent.width; height: parent.height; source: root.rel-poster; image-fit: cover; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 1;
+                            alignment: start;
+                            Text { text: root.rel-title; color: Theme.text; font-size: 20px; font-weight: 800; wrap: word-wrap; }
+                            Text { text: root.rel-meta; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                            Text { text: "В списке: " + root.rel-list; color: Theme.accent; font-size: 12px; font-weight: 700; }
+                        }
+                    }
+                    ScrollView {
+                        height: 44px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Pill { text: "Смотрю"; active: root.rel-list == "Смотрю"; clicked => { root.set-list-status(1); } }
+                            Pill { text: "В планах"; active: root.rel-list == "В планах"; clicked => { root.set-list-status(2); } }
+                            Pill { text: "Готово"; active: root.rel-list == "Готово"; clicked => { root.set-list-status(3); } }
+                            Pill { text: "Ещё…"; clicked => { root.set-list-status(4); } }
+                        }
+                    }
+                    Text { text: root.rel-desc; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+                    SectionTitle { text: "ОЗВУЧКА"; }
+                    ScrollView {
+                        height: 44px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for t in root.rel-types : Pill { text: t.name; active: t.name == root.rel-type-name; clicked => { root.pick-type(t.id); } }
+                        }
+                    }
+                    SectionTitle { text: "ИСТОЧНИК"; }
+                    ScrollView {
+                        height: 44px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for s in root.rel-sources : Pill { text: s.name; active: s.name == root.rel-source-name; clicked => { root.pick-source(s.id); } }
+                        }
+                    }
+                    SectionTitle { text: "СЕРИИ"; }
+                    for e in root.rel-episodes : Rectangle {
+                        height: 54px;
+                        background: eta.has-hover ? Theme.surface2 : Theme.surface;
+                        border-radius: 12px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Text {
+                                text: (e.watched ? "✓ " : "") + e.name;
+                                color: e.watched ? Theme.muted : Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if e.downloaded : Text { text: "●"; color: Theme.accent; vertical-alignment: center; }
+                            Rectangle {
+                                width: 44px;
+                                IconButton {
+                                    x: 0px; y: (parent.height - self.height) / 2;
+                                    kind: "download";
+                                    tint: Theme.muted;
+                                    hover-bg: Theme.border;
+                                    clicked => { root.download-episode(e.position); }
+                                }
+                            }
+                        }
+                        eta := TouchArea {
+                            width: parent.width - 56px;
+                            clicked => { root.play-episode(e.position); }
+                        }
+                    }
+                }
+            }
+
+            if root.page == "login" : VerticalLayout {
+                alignment: center;
+                padding-left: max(24px, (root.content-width - 420px) / 2);
+                padding-right: max(24px, (root.content-width - 420px) / 2);
+                spacing: 12px;
+                Text { text: "AniLot"; color: Theme.accent; font-size: 36px; font-weight: 900; horizontal-alignment: center; }
+                Text { text: "Войдите в аккаунт Anixart"; color: Theme.muted; horizontal-alignment: center; }
+                user := LineEdit { placeholder-text: "Логин"; }
+                pass := LineEdit { placeholder-text: "Пароль"; input-type: password; accepted => { root.login(user.text, pass.text); } }
+                Pill { primary: true; text: "Войти"; clicked => { root.login(user.text, pass.text); } }
+                Pill { text: "Продолжить без входа"; clicked => { root.navigate("home"); } }
+            }
+
+            // ───── настройки: сначала список групп, внутри — сами параметры ─────
+            if root.page == "settings" : ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    padding-left: root.settings-side;
+                    padding-right: root.settings-side;
+                    padding-top: 14px;
+                    padding-bottom: 24px;
+                    spacing: 8px;
+
+                    // заголовок
+                    if root.settings-group == "" : Text { text: "Настройки"; color: Theme.text; font-size: 24px; font-weight: 800; }
+                    if root.settings-group != "" : HorizontalLayout {
+                        spacing: 10px;
+                        Pill { text: "‹  Настройки"; clicked => { root.settings-group = ""; } }
+                        Text { text: root.group-title; color: Theme.text; font-size: 18px; font-weight: 800; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    }
+
+                    // ── список групп ──
+                    if root.settings-group == "" : VerticalLayout {
+                        spacing: 8px;
+                        GroupLink {
+                            title: "Внешний вид";
+                            summary: root.settings.theme + " тема · " + root.settings.display-style;
+                            clicked => { root.settings-group = "appearance"; }
+                        }
+                        GroupLink {
+                            title: "Воспроизведение";
+                            summary: root.settings.player + " · качество " + root.settings.quality + "p";
+                            clicked => { root.settings-group = "playback"; }
+                        }
+                        GroupLink {
+                            title: "Пропуск заставок";
+                            summary: root.settings.aniskip ? (root.settings.aniskip-auto ? "AniSkip включён, автопропуск" : "AniSkip включён") : "AniSkip выключен";
+                            clicked => { root.settings-group = "aniskip"; }
+                        }
+                        GroupLink {
+                            title: "Сеть и кэш";
+                            summary: "API: " + root.settings.api-connection + " · изображения: " + root.settings.image-mode;
+                            clicked => { root.settings-group = "network"; }
+                        }
+                        GroupLink {
+                            title: "Shikimori";
+                            summary: root.shiki-status != "" ? root.shiki-status : "Синхронизация списков";
+                            clicked => { root.settings-group = "shikimori"; }
+                        }
+                        GroupLink {
+                            title: "Аккаунт Anixart";
+                            summary: root.logged-in ? "Вы вошли в аккаунт" : "Вы не вошли";
+                            clicked => { root.settings-group = "account"; }
+                        }
+                        GroupLink {
+                            title: "Обновления и о приложении";
+                            summary: root.version-text;
+                            clicked => { root.settings-group = "about"; }
+                        }
+                    }
+
+                    // ── Внешний вид ──
+                    if root.settings-group == "appearance" : VerticalLayout {
+                        spacing: 8px;
+                        ComboRow {
+                            label: "Тема";
+                            model: ["Светлая", "Тёмная", "Системная"];
+                            current: root.settings.theme;
+                            picked(v) => { root.settings.theme = v; root.settings-changed(root.settings); }
+                        }
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 14px;
+                                spacing: 10px;
+                                Text { text: "Акцентный цвет"; color: Theme.text; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    Swatch { tint: #ff8a00; selected: root.settings.accent == "#ff8a00"; clicked => { root.settings.accent = "#ff8a00"; root.settings-changed(root.settings); } }
+                                    Swatch { tint: #ff4d6d; selected: root.settings.accent == "#ff4d6d"; clicked => { root.settings.accent = "#ff4d6d"; root.settings-changed(root.settings); } }
+                                    Swatch { tint: #a78bfa; selected: root.settings.accent == "#a78bfa"; clicked => { root.settings.accent = "#a78bfa"; root.settings-changed(root.settings); } }
+                                    Swatch { tint: #3b82f6; selected: root.settings.accent == "#3b82f6"; clicked => { root.settings.accent = "#3b82f6"; root.settings-changed(root.settings); } }
+                                    Swatch { tint: #1ec8a5; selected: root.settings.accent == "#1ec8a5"; clicked => { root.settings.accent = "#1ec8a5"; root.settings-changed(root.settings); } }
+                                    Swatch { tint: #f5c518; selected: root.settings.accent == "#f5c518"; clicked => { root.settings.accent = "#f5c518"; root.settings-changed(root.settings); } }
+                                }
+                            }
+                        }
+                        FieldRow {
+                            label: "Свой цвет (HEX)";
+                            field-width: 130px;
+                            value: root.settings.accent;
+                            changed(t) => { root.settings.accent = t; root.settings-changed(root.settings); }
+                        }
+                        ComboRow {
+                            label: "Стиль списков";
+                            model: ["Карточки", "Таблица"];
+                            current: root.settings.display-style;
+                            picked(v) => { root.settings.display-style = v; root.settings-changed(root.settings); }
+                        }
+                    }
+
+                    // ── Воспроизведение ──
+                    if root.settings-group == "playback" : VerticalLayout {
+                        spacing: 8px;
+                        ComboRow {
+                            label: "Плеер";
+                            hint: "Встроенный рисует видео внутри окна";
+                            model: ["Встроенный", "VLC", "Outplayer", "nPlayer"];
+                            current: root.settings.player;
+                            picked(v) => { root.settings.player = v; root.settings-changed(root.settings); }
+                        }
+                        ComboRow {
+                            label: "Предпочитаемое качество";
+                            model: ["360", "480", "720", "1080"];
+                            current: root.settings.quality;
+                            picked(v) => { root.settings.quality = v; root.settings-changed(root.settings); }
+                        }
+                        FieldRow {
+                            label: "Перемотка вперёд (сек)";
+                            hint: "Кнопка с этим числом в плеере";
+                            field-width: 90px;
+                            value: root.settings.skip-seconds;
+                            changed(t) => { root.settings.skip-seconds = t; root.settings-changed(root.settings); }
+                        }
+                        ToggleRow {
+                            label: "Автоматически следующая серия";
+                            checked: root.settings.auto-next;
+                            flipped(v) => { root.settings.auto-next = v; root.settings-changed(root.settings); }
+                        }
+                        ToggleRow {
+                            label: "Запоминать источник";
+                            checked: root.settings.remember-source;
+                            flipped(v) => { root.settings.remember-source = v; root.settings-changed(root.settings); }
+                        }
+                        ToggleRow {
+                            label: "Запоминать позицию";
+                            checked: root.settings.remember-position;
+                            flipped(v) => { root.settings.remember-position = v; root.settings-changed(root.settings); }
+                        }
+                    }
+
+                    // ── AniSkip ──
+                    if root.settings-group == "aniskip" : VerticalLayout {
+                        spacing: 8px;
+                        ToggleRow {
+                            label: "Метки опенингов и эндингов";
+                            hint: "Показывать кнопку пропуска в плеере";
+                            checked: root.settings.aniskip;
+                            flipped(v) => { root.settings.aniskip = v; root.settings-changed(root.settings); }
+                        }
+                        ToggleRow {
+                            label: "Пропускать автоматически";
+                            checked: root.settings.aniskip-auto;
+                            flipped(v) => { root.settings.aniskip-auto = v; root.settings-changed(root.settings); }
+                        }
+                    }
+
+                    // ── Сеть и кэш ──
+                    if root.settings-group == "network" : VerticalLayout {
+                        spacing: 8px;
+                        ComboRow {
+                            label: "Подключение к API";
+                            model: ["Auto", "Primary", "Alternative"];
+                            current: root.settings.api-connection;
+                            picked(v) => { root.settings.api-connection = v; root.settings-changed(root.settings); }
+                        }
+                        ComboRow {
+                            label: "Загрузка изображений";
+                            model: ["Auto", "Direct", "Proxy", "Alternative"];
+                            current: root.settings.image-mode;
+                            picked(v) => { root.settings.image-mode = v; root.settings-changed(root.settings); }
+                        }
+                        FieldRow {
+                            label: "Шаблон прокси";
+                            hint: "Используйте {url} вместо адреса картинки";
+                            field-width: 220px;
+                            value: root.settings.image-proxy;
+                            changed(t) => { root.settings.image-proxy = t; root.settings-changed(root.settings); }
+                        }
+                        SettingRow {
+                            label: "Кэш изображений";
+                            hint: root.cache-text;
+                            Pill { text: "Очистить"; clicked => { root.clear-cache(); } }
+                        }
+                    }
+
+                    // ── Shikimori ──
+                    if root.settings-group == "shikimori" : VerticalLayout {
+                        spacing: 8px;
+                        if root.shiki-status != "" : Rectangle {
+                            background: Theme.surface;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 14px;
+                                Text { text: root.shiki-status; color: Theme.muted; wrap: word-wrap; }
+                            }
+                        }
+                        SectionTitle { text: "ПОДКЛЮЧЕНИЕ"; }
+                        FieldRow {
+                            label: "Client ID";
+                            field-width: 200px;
+                            value: root.settings.shiki-client-id;
+                            changed(t) => { root.settings.shiki-client-id = t; root.settings-changed(root.settings); }
+                        }
+                        FieldRow {
+                            label: "Client Secret";
+                            field-width: 200px;
+                            password: true;
+                            value: root.settings.shiki-client-secret;
+                            changed(t) => { root.settings.shiki-client-secret = t; root.settings-changed(root.settings); }
+                        }
+                        SettingRow {
+                            label: "Код авторизации";
+                            hint: "Если Shikimori попросит ввести код вручную";
+                            code := LineEdit { width: 150px; accepted(t) => { root.shiki-code(t); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Pill { text: "Подключить"; primary: true; clicked => { root.shiki-connect(); } }
+                            Pill { text: "Отключить"; clicked => { root.shiki-disconnect(); } }
+                        }
+                        SectionTitle { text: "СИНХРОНИЗАЦИЯ"; }
+                        ToggleRow {
+                            label: "Переносить прогресс просмотра";
+                            checked: root.settings.shiki-sync-progress;
+                            flipped(v) => { root.settings.shiki-sync-progress = v; root.settings-changed(root.settings); }
+                        }
+                        FieldRow {
+                            label: "Ник на Shikimori";
+                            hint: "Нужен для импорта публичного списка";
+                            field-width: 160px;
+                            value: root.settings.shiki-nick;
+                            changed(t) => { root.settings.shiki-nick = t; root.settings-changed(root.settings); }
+                        }
+                        SettingRow {
+                            label: "Импорт Shikimori → Anixart";
+                            Pill { text: "Импорт"; clicked => { root.shiki-import(root.settings.shiki-nick); } }
+                        }
+                        SettingRow {
+                            label: "Экспорт Anixart → Shikimori";
+                            hint: "Требует подключения аккаунта";
+                            Pill { text: "Экспорт"; clicked => { root.shiki-export(); } }
+                        }
+                        if root.sync-running : SettingRow {
+                            label: "Идёт синхронизация…";
+                            Pill { text: "Остановить"; clicked => { root.shiki-cancel(); } }
+                        }
+                        if root.sync-running : Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.surface2;
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * clamp(root.sync-progress, 0.0, 1.0);
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                        }
+                        if root.sync-text != "" : Text { text: root.sync-text; color: Theme.text; wrap: word-wrap; font-size: 12px; }
+                    }
+
+                    // ── Аккаунт ──
+                    if root.settings-group == "account" : VerticalLayout {
+                        spacing: 8px;
+                        SettingRow {
+                            label: root.logged-in ? "Вы вошли в аккаунт" : "Вы не вошли";
+                            Pill {
+                                text: root.logged-in ? "Выйти" : "Войти";
+                                clicked => { if (root.logged-in) { root.logout(); } else { root.navigate("login"); } }
+                            }
+                        }
+                    }
+
+                    // ── Обновления и о приложении ──
+                    if root.settings-group == "about" : VerticalLayout {
+                        spacing: 8px;
+                        ToggleRow {
+                            label: "Проверять при запуске";
+                            checked: root.settings.check-updates;
+                            flipped(v) => { root.settings.check-updates = v; root.settings-changed(root.settings); }
+                        }
+                        SettingRow {
+                            label: root.version-text;
+                            Pill { text: "Проверить"; clicked => { root.check-updates(); } }
+                        }
+                        if root.update-text != "" : Text { text: root.update-text; color: Theme.text; wrap: word-wrap; font-size: 12px; }
+                        SectionTitle { text: "О ПРИЛОЖЕНИИ"; }
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 14px;
+                                Text { text: "AniLot — неофициальный клиент Anixart. Не связан с Anixart и Shikimori."; color: Theme.muted; wrap: word-wrap; font-size: 12px; }
+                            }
+                        }
+                        SettingRow {
+                            label: "Репозиторий";
+                            Pill { text: "Открыть"; clicked => { root.open-link("https://github.com/vilefex/AniLot"); } }
+                        }
+                        SettingRow {
+                            label: "Сообщить о проблеме";
+                            Pill { text: "Открыть"; clicked => { root.open-link("https://github.com/vilefex/AniLot/issues"); } }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ───── нижняя панель ─────
+        if root.page != "login" && !root.wide : Rectangle {
+            height: 56px + root.safe-bottom;
+            background: Theme.surface;
+            Rectangle { y: 0px; height: 1px; background: Theme.border; }
+            HorizontalLayout {
+                padding-bottom: root.safe-bottom;
+                TabItem { label: "Лента"; selected: root.page == "home"; clicked => { root.navigate("home"); } }
+                TabItem { label: "Поиск"; selected: root.page == "search"; clicked => { root.navigate("search"); } }
+                TabItem { label: "Расписание"; short: "Эфир"; selected: root.page == "schedule"; clicked => { root.navigate("schedule"); } }
+                TabItem { label: "Закладки"; selected: root.page == "bookmarks"; clicked => { root.navigate("bookmarks"); } }
+                TabItem { label: "Загрузки"; selected: root.page == "downloads"; clicked => { root.navigate("downloads"); } }
+                TabItem { label: "Настройки"; selected: root.page == "settings"; clicked => { root.settings-group = ""; root.navigate("settings"); } }
+            }
+        }
+      }
+    }
+
+    // ───── встроенный видеоплеер ─────
+    if root.player-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #000000;
+        init => {
+            root.controls-visible = true;
+            root.idle-ticks = 0;
+            root.player-menu = "";
+        }
+
+        // Автоскрытие: через ~3.5 с без активности панели уезжают, видео остаётся чистым.
+        Timer {
+            interval: 500ms;
+            running: root.controls-visible;
+            triggered => {
+                if (root.paused || seek.dragging || root.player-menu != "" || root.player-error != "") {
+                    root.idle-ticks = 0;
+                } else {
+                    root.idle-ticks += 1;
+                    if (root.idle-ticks >= 7) { root.controls-visible = false; }
+                }
+            }
+        }
+
+        // Горячие клавиши (десктоп): пробел, ←/→, F, Esc.
+        FocusScope {
+            width: 0px;
+            height: 0px;
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == " ") { root.player-toggle(); root.poke(); return accept; }
+                if (event.text == Key.LeftArrow) { root.player-seek-rel(-10); root.poke(); return accept; }
+                if (event.text == Key.RightArrow) { root.player-seek-rel(10); root.poke(); return accept; }
+                if (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А") { root.full-screen = !root.full-screen; return accept; }
+                if (event.text == Key.Escape) {
+                    if (root.player-menu != "") { root.player-menu = ""; }
+                    else if (root.full-screen) { root.full-screen = false; }
+                    else { root.player-close(); }
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.video-frame; image-fit: contain; }
+
+        // крупный значок паузы по центру
+        if root.paused && !root.buffering && root.player-error == "" : Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 76px;
+            height: 76px;
+            border-radius: 38px;
+            background: #00000088;
+            Path {
+                x: (parent.width - self.width) / 2 + 3px; y: (parent.height - self.height) / 2;
+                width: 30px; height: 30px;
+                viewbox-width: 10; viewbox-height: 10;
+                commands: "M 2 0.5 L 9.5 5 L 2 9.5 Z";
+                fill: #ffffff;
+            }
+        }
+
+        if root.buffering : Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 160px;
+            height: 40px;
+            border-radius: 20px;
+            background: #000000aa;
+            Text { width: parent.width; height: parent.height; text: "Буферизация…"; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; font-size: 14px; }
+        }
+
+        if root.player-error != "" : Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 40px, 480px);
+            height: 64px;
+            border-radius: 14px;
+            background: #000000cc;
+            Text { x: 14px; width: parent.width - 28px; height: parent.height; text: root.player-error; color: #ff8f8f; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; font-size: 14px; }
+        }
+
+        // субтитры плавно опускаются, когда панель скрыта
+        if root.subtitle-text != "" : Text {
+            x: 20px;
+            y: parent.height - self.height - (root.controls-visible ? 124px : 40px);
+            width: parent.width - 40px;
+            text: root.subtitle-text;
+            color: #ffffff;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            font-size: 18px;
+            font-weight: 700;
+            stroke: #000000;
+            stroke-width: 1px;
+            stroke-style: outside;
+            animate y { duration: 180ms; easing: ease-out; }
+        }
+
+        // касание/клик по видео
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            mouse-cursor: (root.controls-visible || root.paused) ? MouseCursor.default : MouseCursor.none;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.move) { root.poke(); }
+            }
+            clicked => {
+                if (root.player-menu != "") {
+                    root.player-menu = "";
+                } else if (root.controls-visible) {
+                    root.player-toggle();
+                    root.poke();
+                } else {
+                    root.poke();
+                }
+            }
+        }
+
+        // ── верхняя панель (выезжает сверху) ──
+        Rectangle {
+            x: 0px;
+            y: root.controls-visible ? 0px : -self.height;
+            width: parent.width;
+            height: 84px;
+            background: @linear-gradient(180deg, #000000c0 0%, #00000000 100%);
+            animate y { duration: 200ms; easing: ease-out; }
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.move) { root.poke(); }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                padding-top: 8px;
+                spacing: 6px;
+                alignment: start;
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    IconButton {
+                        kind: "back";
+                        clicked => { root.player-close(); }
+                        activity => { root.poke(); }
+                    }
+                }
+                Text {
+                    text: root.player-title;
+                    color: #ffffff;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    font-size: 15px;
+                    font-weight: 700;
+                }
+            }
+        }
+
+        // ── кнопка пропуска опенинга/эндинга ──
+        if root.skip-visible : Pill {
+            primary: true;
+            text: root.skip-label;
+            x: parent.width - self.width - 16px;
+            y: parent.height - self.height - (root.controls-visible ? 124px : 28px);
+            animate y { duration: 200ms; easing: ease-out; }
+            clicked => { root.player-skip(); }
+        }
+
+        // ── нижняя панель (выезжает снизу) ──
+        Rectangle {
+            x: 0px;
+            y: root.controls-visible ? parent.height - self.height : parent.height;
+            width: parent.width;
+            height: 118px;
+            background: @linear-gradient(180deg, #00000000 0%, #000000d0 100%);
+            animate y { duration: 200ms; easing: ease-out; }
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.move) { root.poke(); }
+                }
+            }
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-bottom: 8px;
+                alignment: end;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: root.pos-text; color: #ffffff; vertical-alignment: center; font-size: 12px; min-width: 40px; }
+                    seek := SeekBar {
+                        horizontal-stretch: 1;
+                        value: root.position;
+                        maximum: root.duration;
+                        seek(v) => { root.player-seek(v); }
+                        activity => { root.poke(); }
+                    }
+                    Text { text: root.dur-text; color: #ffffff; vertical-alignment: center; horizontal-alignment: right; font-size: 12px; min-width: 40px; }
+                }
+                HorizontalLayout {
+                    spacing: 2px;
+                    IconButton {
+                        prominent: true;
+                        kind: root.paused ? "play" : "pause";
+                        clicked => { root.player-toggle(); root.poke(); }
+                        activity => { root.poke(); }
+                    }
+                    IconButton { kind: "text"; label: "−10"; clicked => { root.player-seek-rel(-10); root.poke(); } activity => { root.poke(); } }
+                    IconButton { kind: "text"; label: "+10"; clicked => { root.player-seek-rel(10); root.poke(); } activity => { root.poke(); } }
+                    IconButton { kind: "text"; label: "+" + root.settings.skip-seconds; clicked => { root.player-seek-rel(0); root.poke(); } activity => { root.poke(); } }
+                    IconButton { kind: "next"; clicked => { root.player-next(); root.poke(); } activity => { root.poke(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    IconButton {
+                        kind: "more";
+                        clicked => { root.player-menu = root.player-menu == "" ? "main" : ""; root.poke(); }
+                        activity => { root.poke(); }
+                    }
+                    if root.width > 520px : IconButton {
+                        kind: "fullscreen";
+                        clicked => { root.full-screen = !root.full-screen; root.poke(); }
+                        activity => { root.poke(); }
+                    }
+                }
+            }
+        }
+
+        // ── панель настроек плеера: скорость, качество, субтитры, внешний плеер ──
+        if root.player-menu != "" : Rectangle {
+            width: min(parent.width - 24px, 290px);
+            height: min(parent.height - 200px, root.menu-rows * 46px + 16px);
+            x: parent.width - self.width - 12px;
+            y: parent.height - 126px - self.height;
+            background: #1b1b20f2;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: #ffffff22;
+            clip: true;
+            TouchArea { }
+            ScrollView {
+                VerticalLayout {
+                    padding: 8px;
+
+                    if root.player-menu == "main" : VerticalLayout {
+                        OptionRow { text: "Скорость"; trailing: root.speed-current; chevron: true; clicked => { root.player-menu = "speed"; } activity => { root.poke(); } }
+                        OptionRow { text: "Качество"; trailing: root.quality-current; chevron: true; clicked => { root.player-menu = "quality"; } activity => { root.poke(); } }
+                        OptionRow { text: "Субтитры"; trailing: root.subtitle-current; chevron: true; clicked => { root.player-menu = "subs"; } activity => { root.poke(); } }
+                        OptionRow { text: "Внешний плеер"; chevron: true; clicked => { root.player-menu = "ext"; } activity => { root.poke(); } }
+                    }
+                    if root.player-menu == "speed" : VerticalLayout {
+                        OptionRow { text: "‹  Скорость"; clicked => { root.player-menu = "main"; } activity => { root.poke(); } }
+                        for sp in ["0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"] : OptionRow {
+                            text: sp;
+                            selected: sp == root.speed-current;
+                            clicked => { root.player-speed(sp); root.player-menu = ""; }
+                            activity => { root.poke(); }
+                        }
+                    }
+                    if root.player-menu == "quality" : VerticalLayout {
+                        OptionRow { text: "‹  Качество"; clicked => { root.player-menu = "main"; } activity => { root.poke(); } }
+                        for q in root.quality-list : OptionRow {
+                            text: q;
+                            selected: q == root.quality-current;
+                            clicked => { root.player-quality(q); root.player-menu = ""; }
+                            activity => { root.poke(); }
+                        }
+                    }
+                    if root.player-menu == "subs" : VerticalLayout {
+                        OptionRow { text: "‹  Субтитры"; clicked => { root.player-menu = "main"; } activity => { root.poke(); } }
+                        for st in root.subtitle-list : OptionRow {
+                            text: st;
+                            selected: st == root.subtitle-current;
+                            clicked => { root.player-subtitle(st); root.player-menu = ""; }
+                            activity => { root.poke(); }
+                        }
+                    }
+                    if root.player-menu == "ext" : VerticalLayout {
+                        OptionRow { text: "‹  Внешний плеер"; clicked => { root.player-menu = "main"; } activity => { root.poke(); } }
+                        OptionRow { text: "VLC"; clicked => { root.player-external("VLC"); root.player-menu = ""; } activity => { root.poke(); } }
+                        OptionRow { text: "Outplayer"; clicked => { root.player-external("Outplayer"); root.player-menu = ""; } activity => { root.poke(); } }
+                        OptionRow { text: "nPlayer"; clicked => { root.player-external("nPlayer"); root.player-menu = ""; } activity => { root.poke(); } }
+                        OptionRow { text: "Копировать ссылку"; clicked => { root.player-share(); root.player-menu = ""; } activity => { root.poke(); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // ───── уведомление и индикатор занятости (поверх всего, в том числе плеера) ─────
+    if root.toast != "" : Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - (root.player-open ? 150px : 76px);
+        width: min(root.width - 32px, 520px);
+        height: 44px;
+        background: #000000e6;
+        border-radius: 22px;
+        Text { text: root.toast; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; overflow: elide; width: parent.width - 20px; height: parent.height; x: 10px; }
+    }
+
+    if root.busy && !root.player-open : Rectangle {
+        x: root.width - 60px;
+        y: 12px;
+        width: 44px;
+        height: 24px;
+        Text { text: "…"; color: Theme.accent; font-size: 22px; font-weight: 900; }
+    }
+}
