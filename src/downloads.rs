@@ -161,9 +161,31 @@ async fn fetch_text(url: &str, h: &Headers) -> Result<String> {
     Err(last)
 }
 
-/// Общий размер из `Content-Range: bytes 100-999/1000`.
+/// Разбирает `Content-Range: bytes 100-999/1000`.
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = v.trim().strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total.trim() == "*" { None } else { Some(total.trim().parse::<u64>().ok()?) };
+    if total.map(|n| end >= n).unwrap_or(false) {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Общий размер из частичного Content-Range.
 fn total_from_content_range(v: &str) -> Option<u64> {
-    v.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok())
+    parse_content_range(v).and_then(|(_, _, total)| total)
+}
+
+/// Полный размер из ответа 416: `Content-Range: bytes */1000`.
+fn total_from_unsatisfied_range(v: &str) -> Option<u64> {
+    v.trim().strip_prefix("bytes */")?.parse::<u64>().ok()
 }
 
 /// Скачивает файл во временный `*.part` с докачкой (`Range`) и атомарным переименованием.
@@ -199,21 +221,52 @@ async fn download_file(
                 .map_err(|_| AniError::Network("таймаут ответа сервера".into()))??;
             let status = resp.status().as_u16();
             if status == 416 && have > 0 {
-                // Файл уже докачан целиком.
-                tokio::fs::rename(&tmp, dest).await?;
-                return Ok(have);
+                let reported_total = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(total_from_unsatisfied_range);
+                if reported_total == Some(have) {
+                    // 416 подтверждает завершение только если сервер сообщает ровно наш размер.
+                    tokio::fs::rename(&tmp, dest).await?;
+                    return Ok(have);
+                }
+                // Локальная часть не соответствует текущему ресурсу — сбрасываем её и повторяем с нуля.
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(AniError::Network("сервер отклонил Range: размер частичного файла не совпадает".into()));
             }
             if !(status == 200 || status == 206) {
                 return Err(AniError::Http(status));
             }
-            let (mut file, mut total, total_len) = if status == 206 && have > 0 {
-                let len = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(total_from_content_range);
-                let f = tokio::fs::OpenOptions::new().append(true).open(&tmp).await?;
-                (f, have, len)
+
+            let (mut file, mut total, total_len, expected_segment) = if status == 206 {
+                let raw_range = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| AniError::Network("ответ 206 без Content-Range".into()))?;
+                let (start, end, full_len) = parse_content_range(raw_range)
+                    .ok_or_else(|| AniError::Network("некорректный Content-Range".into()))?;
+                if start != have {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(AniError::Network(format!("Range начался с {start}, ожидался {have}")));
+                }
+                let segment_len = end - start + 1;
+                if resp.content_length().map(|n| n != segment_len).unwrap_or(false) {
+                    return Err(AniError::Network("Content-Length не совпадает с Content-Range".into()));
+                }
+                let file = if have > 0 {
+                    tokio::fs::OpenOptions::new().append(true).open(&tmp).await?
+                } else {
+                    tokio::fs::File::create(&tmp).await?
+                };
+                (file, have, full_len, Some(segment_len))
             } else {
                 // Сервер не поддерживает Range (или это первая попытка) — качаем с начала.
-                (tokio::fs::File::create(&tmp).await?, 0u64, resp.content_length())
+                let len = resp.content_length();
+                (tokio::fs::File::create(&tmp).await?, 0u64, len, len)
             };
+            let mut received = 0u64;
             on_bytes(total, total_len);
             loop {
                 let chunk = tokio::time::timeout(STALL_TIMEOUT, resp.chunk())
@@ -224,15 +277,21 @@ async fn download_file(
                     return Err(AniError::Cancelled);
                 }
                 file.write_all(&chunk).await?;
-                total += chunk.len() as u64;
+                let chunk_len = chunk.len() as u64;
+                total += chunk_len;
+                received += chunk_len;
                 on_bytes(total, total_len);
             }
             file.flush().await?;
             drop(file);
+            if let Some(expected) = expected_segment {
+                if received != expected {
+                    return Err(AniError::Network(format!("получено {received} из {expected} байт диапазона")));
+                }
+            }
             if let Some(expected) = total_len {
-                if total < expected {
-                    // Соединение закрылось раньше времени — повторим с докачкой.
-                    return Err(AniError::Network(format!("получено {total} из {expected} байт")));
+                if total != expected {
+                    return Err(AniError::Network(format!("получено {total} из {expected} байт файла")));
                 }
             }
             if total == 0 {
@@ -569,8 +628,13 @@ mod tests {
 
     #[test]
     fn content_range_total() {
-        assert_eq!(total_from_content_range("bytes 100-999/1000"), Some(1000));
-        assert_eq!(total_from_content_range("bytes */*"), None);
+        assert_eq!(parse_content_range("bytes 100-999/1000"), Some((100, 999, Some(1000))));
+        assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, 99, None)));
+        assert_eq!(parse_content_range("bytes 100-999/1000"), Some((100, 999, total_from_content_range("bytes 100-999/1000"))));
+        assert_eq!(parse_content_range("bytes 10-9/100"), None);
+        assert_eq!(parse_content_range("bytes 100-1000/1000"), None);
+        assert_eq!(total_from_unsatisfied_range("bytes */1000"), Some(1000));
+        assert_eq!(total_from_unsatisfied_range("bytes */*"), None);
     }
 
     #[test]
