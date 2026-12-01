@@ -117,34 +117,48 @@ async fn fetch_text(url: &str, h: &Headers) -> Result<String> {
     Ok(resp.text().await?)
 }
 
-async fn download_file(url: &str, h: &Headers, dest: &Path, cancel: &AtomicBool, mut on_bytes: impl FnMut(u64) + Send) -> Result<u64> {
+async fn download_file(
+    url: &str,
+    h: &Headers,
+    dest: &Path,
+    cancel: &AtomicBool,
+    mut on_bytes: impl FnMut(u64, Option<u64>) + Send,
+) -> Result<u64> {
     let mut last = AniError::Cancelled;
     for attempt in 0..3u64 {
         if cancel.load(Ordering::SeqCst) {
             return Err(AniError::Cancelled);
         }
+
         let result: Result<u64> = async {
             let mut resp = headers_req(url, h).send().await?;
             if !resp.status().is_success() {
                 return Err(AniError::Http(resp.status().as_u16()));
             }
+
+            let total_len = resp.content_length();
             let tmp = dest.with_extension("part");
             let mut file = tokio::fs::File::create(&tmp).await?;
             let mut total = 0u64;
+            // Сбрасываем счётчик при повторной попытке, чтобы прогресс не превысил 100%.
+            on_bytes(0, total_len);
+
             while let Some(chunk) = resp.chunk().await? {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(AniError::Cancelled);
                 }
                 file.write_all(&chunk).await?;
                 total += chunk.len() as u64;
-                on_bytes(chunk.len() as u64);
+                on_bytes(chunk.len() as u64, total_len);
             }
+
             file.flush().await?;
             drop(file);
             tokio::fs::rename(&tmp, dest).await?;
             Ok(total)
         }
         .await;
+
         match result {
             Ok(n) => return Ok(n),
             Err(AniError::Cancelled) => return Err(AniError::Cancelled),
@@ -229,6 +243,12 @@ pub struct Request {
 /// Ставит загрузку в очередь и выполняет (по одной за раз). Возвращает id.
 pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) -> String {
     let id = entry_id(req.release_id, req.source_id, req.position);
+    if let Some(existing) = get(&id) {
+        if matches!(&existing.status, DlStatus::Queued | DlStatus::Running | DlStatus::Done) {
+            on_update(existing);
+            return id;
+        }
+    }
     let dir = data_dir().join("downloads").join(&id);
     let _ = std::fs::create_dir_all(&dir);
     let is_hls = req.stream.kind == StreamKind::Hls;
@@ -250,7 +270,13 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
     put(&entry);
     on_update(entry.clone());
     let flag = Arc::new(AtomicBool::new(false));
-    cancel_flags().lock().insert(id.clone(), flag.clone());
+    {
+        let mut active = cancel_flags().lock();
+        if active.contains_key(&id) {
+            return id;
+        }
+        active.insert(id.clone(), flag.clone());
+    }
 
     let id2 = id.clone();
     crate::util::runtime().spawn(async move {
@@ -265,6 +291,7 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
             on_update(e.clone());
         })
         .await;
+        let result = if flag.load(Ordering::SeqCst) { Err(AniError::Cancelled) } else { result };
         match result {
             Ok(bytes) => {
                 e.status = DlStatus::Done;
@@ -280,14 +307,19 @@ pub fn start(req: Request, on_update: Arc<dyn Fn(DownloadEntry) + Send + Sync>) 
         if e.status != DlStatus::Done {
             let _ = std::fs::remove_dir_all(&dir);
         }
-        put(&e);
+        if e.status == DlStatus::Cancelled {
+            // Отменённая/удалённая загрузка не должна «воскресать» в списке.
+            store().remove(NS, &id2);
+        } else {
+            put(&e);
+        }
         on_update(e);
         cancel_flags().lock().remove(&id2);
     });
     id
 }
 
-async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &AtomicBool, on_progress: &mut (dyn FnMut(f64, u64) + Send)) -> Result<u64> {
+async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &Arc<AtomicBool>, on_progress: &mut (dyn FnMut(f64, u64) + Send)) -> Result<u64> {
     match stream.kind {
         StreamKind::Hls => {
             let mut url = stream.url.clone();
@@ -301,11 +333,34 @@ async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &AtomicBool, on_p
                 return Err(AniError::Parse("плейлист пуст".into()));
             }
             let total = files.len();
-            let mut bytes = 0u64;
-            for (i, (u, name)) in files.iter().enumerate() {
-                let n = download_file(u, &stream.headers, &dir.join(name), cancel, |_| {}).await?;
-                bytes += n;
-                on_progress((i + 1) as f64 / total as f64, bytes);
+            // Одновременно качаем несколько сегментов вместо последовательной загрузки.
+            let sem = Arc::new(tokio::sync::Semaphore::new(6));
+            let mut set = tokio::task::JoinSet::new();
+            for (u, name) in files {
+                let (sem, headers, dest, cancel) = (sem.clone(), stream.headers.clone(), dir.join(&name), cancel.clone());
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    download_file(&u, &headers, &dest, &cancel, |_, _| {}).await
+                });
+            }
+
+            let (mut done, mut bytes) = (0usize, 0u64);
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok(Ok(n)) => {
+                        done += 1;
+                        bytes += n;
+                        on_progress(done as f64 / total as f64, bytes);
+                    }
+                    Ok(Err(e)) => {
+                        set.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        set.abort_all();
+                        return Err(AniError::Parse(format!("задача загрузки: {e}")));
+                    }
+                }
             }
             tokio::fs::write(path, local).await?;
             Ok(bytes)
@@ -315,8 +370,23 @@ async fn run(stream: &Stream, dir: &Path, path: &Path, cancel: &AtomicBool, on_p
                 return Err(AniError::Unsupported("загрузка DASH не поддерживается".into()));
             }
             let mut got = 0u64;
-            let n = download_file(&stream.url, &stream.headers, path, cancel, |b| {
+            let mut last_pct = -1i32;
+            let n = download_file(&stream.url, &stream.headers, path, cancel, |b, len| {
+                if b == 0 {
+                    got = 0;
+                    last_pct = -1;
+                    on_progress(0.0, 0);
+                    return;
+                }
                 got += b;
+                if let Some(total) = len.filter(|t| *t > 0) {
+                    let frac = (got as f64 / total as f64).min(1.0);
+                    let pct = (frac * 100.0) as i32;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        on_progress(frac, got);
+                    }
+                }
             })
             .await?;
             on_progress(1.0, n);

@@ -44,6 +44,7 @@ thread_local! {
     static MODELS: RefCell<Option<Models>> = const { RefCell::new(None) };
     static PLAYER: RefCell<Option<PlayerCtl>> = const { RefCell::new(None) };
     static TIMER: Timer = Timer::default();
+    static FRAME_TIMER: Timer = Timer::default();
 }
 
 fn models() -> Models {
@@ -657,9 +658,6 @@ fn tick(ui: &MainWindow) {
         if let Some(e) = &st.error {
             ui.set_player_error(e.clone().into());
         }
-        if let Some(f) = c.backend.poll_frame() {
-            ui.set_video_frame(frame_image(&f));
-        }
         ui.set_subtitle_text(c.track.as_ref().and_then(|t| t.text_at(st.position)).unwrap_or_default().into());
 
         match c.skip.on_tick(st.position) {
@@ -714,6 +712,20 @@ fn tick(ui: &MainWindow) {
         }
         After::Next => play_next(&ui.as_weak()),
     }
+}
+
+/// Частый опрос кадров; состояние плеера обновляется отдельным, более редким таймером.
+fn tick_frame(ui: &MainWindow) {
+    if !ui.get_player_open() {
+        return;
+    }
+    PLAYER.with(|p| {
+        if let Some(c) = p.borrow_mut().as_mut() {
+            if let Some(f) = c.backend.poll_frame() {
+                ui.set_video_frame(frame_image(&f));
+            }
+        }
+    });
 }
 
 fn mark_watched(weak: &Weak<MainWindow>, ctx: EpisodeCtx) {
@@ -798,6 +810,21 @@ fn refresh_downloads(weak: &Weak<MainWindow>) {
 }
 
 fn download_episode(weak: &Weak<MainWindow>, ctx: EpisodeCtx) {
+    let id = downloads::entry_id(ctx.release.id, ctx.source_id, ctx.position);
+    if let Some(e) = downloads::get(&id) {
+        match e.status {
+            downloads::DlStatus::Done => {
+                toast(weak, "Серия уже загружена");
+                return;
+            }
+            downloads::DlStatus::Queued | downloads::DlStatus::Running => {
+                toast(weak, "Серия уже загружается — прогресс на вкладке «Загрузки»");
+                return;
+            }
+            _ => {}
+        }
+    }
+
     busy(weak, true);
     let w = weak.clone();
     runtime().spawn(async move {
@@ -816,8 +843,11 @@ fn download_episode(weak: &Weak<MainWindow>, ctx: EpisodeCtx) {
                     source_id: ctx.source_id,
                     stream,
                 },
-                Arc::new(move |_: downloads::DownloadEntry| {
+                Arc::new(move |e: downloads::DownloadEntry| {
                     refresh_downloads(&wd);
+                    if e.status == downloads::DlStatus::Done {
+                        publish_release(&wd);
+                    }
                 }),
             );
             Ok(())
@@ -1383,13 +1413,24 @@ pub fn run() -> Result<(), slint::PlatformError> {
     });
     ui.on_shiki_cancel(|| sync::cancel());
 
-    // таймер плеера
+    // Состояние плеера опрашиваем реже; кадры обновляются отдельным быстрым таймером.
     {
         let w = w.clone();
         TIMER.with(|t| {
-            t.start(TimerMode::Repeated, Duration::from_millis(33), move || {
+            t.start(TimerMode::Repeated, Duration::from_millis(100), move || {
                 if let Some(ui) = w.upgrade() {
                     tick(&ui);
+                }
+            })
+        });
+    }
+    {
+        let w = w.clone();
+        let frame_ms: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 16 } else { 8 };
+        FRAME_TIMER.with(|t| {
+            t.start(TimerMode::Repeated, Duration::from_millis(frame_ms), move || {
+                if let Some(ui) = w.upgrade() {
+                    tick_frame(&ui);
                 }
             })
         });

@@ -115,6 +115,8 @@ pub struct MpvBackend {
     loaded: bool,
     error: Option<String>,
     force_frame: bool,
+    /// Размер кадра для UI, посчитанный один раз на файл.
+    frame_dims: (u32, u32),
 }
 
 impl MpvBackend {
@@ -125,7 +127,7 @@ impl MpvBackend {
             if handle.is_null() {
                 return Err(AniError::Unsupported("mpv_create вернул NULL".into()));
             }
-            let mut be = MpvBackend { api, handle, render: null_mut(), buf: Vec::new(), loaded: false, error: None, force_frame: false };
+            let mut be = MpvBackend { api, handle, render: null_mut(), buf: Vec::new(), loaded: false, error: None, force_frame: false, frame_dims: (0, 0) };
             for (k, v) in [
                 ("vo", "libmpv"),
                 ("hwdec", "no"),
@@ -134,6 +136,15 @@ impl MpvBackend {
                 ("terminal", "no"),
                 ("audio-client-name", "AniLot"),
                 ("load-unsafe-playlists", "yes"),
+                // быстрый и лёгкий масштабатор для программного рендера
+                ("sws-allow-zimg", "no"),
+                ("sws-scaler", "bilinear"),
+                ("sws-fast", "yes"),
+                ("vd-lavc-fast", "yes"),
+                // буфер для сетевых потоков, чтобы не было подвисаний на HLS
+                ("cache", "yes"),
+                ("demuxer-readahead-secs", "30"),
+                ("demuxer-max-bytes", "100MiB"),
                 ("demuxer-lavf-o", "protocol_whitelist=file,http,https,tls,tcp,crypto,data"),
             ] {
                 (be.api.set_option_string)(be.handle, cstr(k).as_ptr(), cstr(v).as_ptr());
@@ -257,6 +268,7 @@ impl PlayerBackend for MpvBackend {
         self.set_prop("pause", "no");
         self.loaded = true;
         self.force_frame = true;
+        self.frame_dims = (0, 0);
         Ok(())
     }
 
@@ -299,9 +311,12 @@ impl PlayerBackend for MpvBackend {
         if flags & UPDATE_FRAME == 0 && !self.force_frame {
             return None;
         }
-        let dw = self.get_i64("dwidth").unwrap_or(0).max(0) as u32;
-        let dh = self.get_i64("dheight").unwrap_or(0).max(0) as u32;
-        let (w, h) = fit_frame(dw, dh);
+        if self.frame_dims.0 == 0 {
+            let dw = self.get_i64("dwidth").unwrap_or(0).max(0) as u32;
+            let dh = self.get_i64("dheight").unwrap_or(0).max(0) as u32;
+            self.frame_dims = fit_frame(dw, dh);
+        }
+        let (w, h) = self.frame_dims;
         if w == 0 {
             return None;
         }
@@ -326,7 +341,8 @@ impl PlayerBackend for MpvBackend {
         for px in self.buf.chunks_exact_mut(4) {
             px[3] = 255;
         }
-        Some(VideoFrame { width: w, height: h, rgba: self.buf.clone() })
+        // Передаём буфер кадра без дополнительного клонирования.
+        Some(VideoFrame { width: w, height: h, rgba: std::mem::take(&mut self.buf) })
     }
 }
 
