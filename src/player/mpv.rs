@@ -125,7 +125,7 @@ struct Shared {
     /// Нужно отрисовать кадр, даже если mpv не сообщил о новом (после load/seek).
     force: AtomicBool,
     /// Размер кадра нужно пересчитать (новый файл).
-    reset_dims: AtomicBool,
+    dims: Mutex<(u32, u32)>,
     wake: Mutex<bool>,
     cv: Condvar,
     /// Последний готовый кадр. Устаревшие кадры затираются — UI всегда берёт самый свежий.
@@ -138,7 +138,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
             force: AtomicBool::new(false),
-            reset_dims: AtomicBool::new(true),
+            dims: Mutex::new((0, 0)),
             wake: Mutex::new(false),
             cv: Condvar::new(),
             frame: Mutex::new(None),
@@ -171,9 +171,8 @@ impl Raw {
 /// Поток отрисовки: ждёт колбэк mpv, рисует кадр в RGBA и кладёт его в `Shared::frame`.
 /// Так тяжёлые масштабирование и конвертация не блокируют UI-поток, а смена кадров
 /// идёт ровно тогда, когда их просит mpv, а не по таймеру интерфейса — это убирает рывки.
-fn render_loop(api: Arc<Api>, handle: Raw, render: Raw, shared: Arc<Shared>) {
-    let (handle, render) = (handle.ptr(), render.ptr());
-    let mut dims: (u32, u32) = (0, 0);
+fn render_loop(api: Arc<Api>, render: Raw, shared: Arc<Shared>) {
+    let render = render.ptr();
     loop {
         {
             let mut woke = shared.wake.lock();
@@ -188,22 +187,12 @@ fn render_loop(api: Arc<Api>, handle: Raw, render: Raw, shared: Arc<Shared>) {
         if !shared.loaded.load(Ordering::Acquire) {
             continue;
         }
-        if shared.reset_dims.swap(false, Ordering::AcqRel) {
-            dims = (0, 0);
-        }
         let flags = unsafe { (api.render_update)(render) };
         let forced = shared.force.load(Ordering::Acquire);
         if flags & UPDATE_FRAME == 0 && !forced {
             continue;
         }
-        if dims.0 == 0 {
-            let (mut dw, mut dh) = (0i64, 0i64);
-            unsafe {
-                (api.get_property)(handle, cstr("dwidth").as_ptr(), FORMAT_INT64, &mut dw as *mut i64 as *mut c_void);
-                (api.get_property)(handle, cstr("dheight").as_ptr(), FORMAT_INT64, &mut dh as *mut i64 as *mut c_void);
-            }
-            dims = fit_frame(dw.max(0) as u32, dh.max(0) as u32);
-        }
+        let dims = *shared.dims.lock();
         if dims.0 == 0 {
             // Видео ещё не сконфигурировано: повторим на следующем пробуждении.
             shared.force.store(true, Ordering::Release);
@@ -244,6 +233,7 @@ pub struct MpvBackend {
     error: Option<String>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    frame_dims: (u32, u32),
 }
 
 /// Настройки mpv для программного рендера и сетевых потоков (HLS Kodik/Libria и MP4).
@@ -290,7 +280,7 @@ impl MpvBackend {
             if handle.is_null() {
                 return Err(AniError::Unsupported("mpv_create вернул NULL".into()));
             }
-            let mut be = MpvBackend { api, handle, render: null_mut(), loaded: false, error: None, shared: Arc::new(Shared::new()), thread: None };
+            let mut be = MpvBackend { api, handle, render: null_mut(), loaded: false, error: None, shared: Arc::new(Shared::new()), thread: None, frame_dims: (0, 0) };
             for (k, v) in base_options() {
                 let rc = (be.api.set_option_string)(be.handle, cstr(k).as_ptr(), cstr(&v).as_ptr());
                 if rc < 0 {
@@ -315,11 +305,11 @@ impl MpvBackend {
             // `Shared` живёт в `be` до конца Drop, поэтому сырой указатель остаётся валидным.
             (be.api.render_set_update_callback)(ctx, Some(on_render_update), Arc::as_ptr(&be.shared) as *mut c_void);
             let (api, shared) = (be.api.clone(), be.shared.clone());
-            let (h, r) = (Raw(be.handle), Raw(ctx));
+            let r = Raw(ctx);
             be.thread = Some(
                 std::thread::Builder::new()
                     .name("anilot-mpv-render".into())
-                    .spawn(move || render_loop(api, h, r, shared))
+                    .spawn(move || render_loop(api, r, shared))
                     .map_err(|e| AniError::Unsupported(format!("поток отрисовки: {e}")))?,
             );
             Ok(be)
@@ -335,6 +325,12 @@ impl MpvBackend {
                 CStr::from_ptr(p).to_string_lossy().into_owned()
             }
         }
+    }
+
+    fn get_i64(&self, name: &str) -> Option<i64> {
+        let mut v: i64 = 0;
+        let rc = unsafe { (self.api.get_property)(self.handle, cstr(name).as_ptr(), FORMAT_INT64, &mut v as *mut i64 as *mut c_void) };
+        (rc >= 0).then_some(v)
     }
 
     fn set_prop(&self, name: &str, value: &str) -> c_int {
@@ -427,7 +423,8 @@ impl PlayerBackend for MpvBackend {
         self.set_prop("pause", "no");
         self.loaded = true;
         *self.shared.frame.lock() = None;
-        self.shared.reset_dims.store(true, Ordering::Release);
+        self.frame_dims = (0, 0);
+        *self.shared.dims.lock() = (0, 0);
         self.shared.force.store(true, Ordering::Release);
         self.shared.loaded.store(true, Ordering::Release);
         self.shared.notify();
@@ -471,6 +468,18 @@ impl PlayerBackend for MpvBackend {
     fn poll_frame(&mut self) -> Option<VideoFrame> {
         if !self.loaded {
             return None;
+        }
+        // Свойства mpv читаются из основного потока: обычный mpv_get_property нельзя
+        // вызывать из render-потока (он зарезервирован для render API).
+        if self.frame_dims.0 == 0 {
+            let dw = self.get_i64("dwidth").unwrap_or(0).max(0) as u32;
+            let dh = self.get_i64("dheight").unwrap_or(0).max(0) as u32;
+            self.frame_dims = fit_frame(dw, dh);
+            if self.frame_dims.0 > 0 {
+                *self.shared.dims.lock() = self.frame_dims;
+                self.shared.force.store(true, Ordering::Release);
+                self.shared.notify();
+            }
         }
         // Кадр уже отрисован потоком отрисовки — здесь только забираем его.
         self.shared.frame.lock().take()
