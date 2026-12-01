@@ -630,9 +630,10 @@ mod tests {
     fn content_range_total() {
         assert_eq!(parse_content_range("bytes 100-999/1000"), Some((100, 999, Some(1000))));
         assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, 99, None)));
-        assert_eq!(parse_content_range("bytes 100-999/1000"), Some((100, 999, total_from_content_range("bytes 100-999/1000"))));
+        assert_eq!(total_from_content_range("bytes 100-999/1000"), Some(1000));
         assert_eq!(parse_content_range("bytes 10-9/100"), None);
         assert_eq!(parse_content_range("bytes 100-1000/1000"), None);
+        assert_eq!(parse_content_range("not a range"), None);
         assert_eq!(total_from_unsatisfied_range("bytes */1000"), Some(1000));
         assert_eq!(total_from_unsatisfied_range("bytes */*"), None);
     }
