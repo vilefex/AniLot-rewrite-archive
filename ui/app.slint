@@ -277,6 +277,10 @@ component TabItem inherits Rectangle {
         animate width { duration: 150ms; }
     }
     VerticalLayout {
+        // Не участвует в расчёте preferred-width TabItem: иначе текст зависит
+        // от ширины элемента, а ширина элемента — от preferred-width текста.
+        x: 0px;
+        y: 0px;
         alignment: center;
         Text {
             text: (root.width < 78px && root.short != "") ? root.short : root.label;
@@ -420,6 +424,9 @@ component SettingRow inherits Rectangle {
     background: Theme.surface;
     border-radius: 12px;
     HorizontalLayout {
+        // Контентная раскладка не должна определять размер самой строки.
+        x: 0px;
+        y: 0px;
         padding-left: 14px;
         padding-right: 12px;
         padding-top: 8px;
@@ -450,7 +457,8 @@ component ComboRow inherits SettingRow {
     in property <string> current;
     callback picked(string);
     ComboBox {
-        width: min(150px, root.width * 0.45);
+        // Фиксированная preferred width исключает цикл через ширину SettingRow.
+        width: 140px;
         model: root.model;
         current-value: root.current;
         selected(v) => { root.picked(v); }
@@ -463,7 +471,8 @@ component FieldRow inherits SettingRow {
     in property <bool> password: false;
     callback changed(string);
     LineEdit {
-        width: min(root.field-width, root.width * 0.45);
+        // Ширина зависит только от настройки поля, а не от родительского layout.
+        width: min(root.field-width, 160px);
         input-type: root.password ? InputType.password : InputType.text;
         text: root.value;
         edited(t) => { root.changed(t); }
@@ -645,6 +654,9 @@ export component MainWindow inherits Window {
     }
 
     HorizontalLayout {
+      // Размер главного layout задаётся окном, а не его содержимым.
+      x: 0px;
+      y: 0px;
       if root.wide && root.page != "login" : Rectangle {
         width: 210px;
         background: Theme.surface;
@@ -654,7 +666,7 @@ export component MainWindow inherits Window {
             padding-top: 12px + root.safe-top;
             spacing: 4px;
             alignment: start;
-            Text { text: "AniLot"; color: Theme.accent; font-size: 22px; font-weight: 900; height: 52px; vertical-alignment: center; x: 6px; }
+            Text { text: "AniLot"; color: Theme.accent; font-size: 22px; font-weight: 900; height: 52px; width: parent.width - 12px; vertical-alignment: center; x: 6px; }
             RailItem { label: "Лента"; selected: root.page == "home"; clicked => { root.navigate("home"); } }
             RailItem { label: "Поиск"; selected: root.page == "search"; clicked => { root.navigate("search"); } }
             RailItem { label: "Расписание"; selected: root.page == "schedule"; clicked => { root.navigate("schedule"); } }
