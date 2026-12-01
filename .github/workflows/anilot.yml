@@ -311,6 +311,24 @@ jobs:
           cargo ndk --platform 26 -t arm64-v8a -t x86_64 \
             -o android/app/src/main/jniLibs \
             build --release --lib --no-default-features --features android
+      - name: Bundle NDK libc++ runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_SYSROOT_LIB="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
+          install -D "$NDK_SYSROOT_LIB/aarch64-linux-android/libc++_shared.so" \
+            android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+          install -D "$NDK_SYSROOT_LIB/x86_64-linux-android/libc++_shared.so" \
+            android/app/src/main/jniLibs/x86_64/libc++_shared.so
+          LLVM_READ_ELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for ABI in arm64-v8a x86_64; do
+            NATIVE="android/app/src/main/jniLibs/$ABI/libanilot.so"
+            if ! "$LLVM_READ_ELF" -d "$NATIVE" | grep -Fq "libc++_shared.so"; then
+              echo "::error::libanilot.so for $ABI is not linked against libc++_shared.so"
+              exit 1
+            fi
+            test -s "android/app/src/main/jniLibs/$ABI/libc++_shared.so"
+          done
       - name: Launcher icons
         run: |
           sudo apt-get install -y imagemagick >/dev/null
@@ -325,6 +343,18 @@ jobs:
           done
       - name: Build APK
         run: gradle -p android assembleRelease --no-daemon
+      - name: Verify APK native runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="$(mktemp -d)"
+          unzip -q android/app/build/outputs/apk/release/app-release-unsigned.apk -d "$APK_DIR"
+          LLVM_READ_ELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for ABI in arm64-v8a x86_64; do
+            test -s "$APK_DIR/lib/$ABI/libanilot.so"
+            test -s "$APK_DIR/lib/$ABI/libc++_shared.so"
+            "$LLVM_READ_ELF" -d "$APK_DIR/lib/$ABI/libanilot.so" | grep -F "libc++_shared.so"
+          done
       - name: Sign APK (CI keystore)
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
